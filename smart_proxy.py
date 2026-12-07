@@ -32,15 +32,51 @@ from mitmproxy.proxy.layers import modes
 logger = logging.getLogger("smart_proxy")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-# Query-string parameters whose values are credentials; never log them.
-_SECRET_QS = re.compile(
-    r"(?i)([?&;](?:api_?key|key|token|access_token|auth|password|passwd|secret|user_id|login)=)[^&#\s]*"
+# Log redaction (logging only; never applied to request data). A "parameter" is a separator
+# (?, &, ; or their percent-encoded forms %3F / %26 for URLs nested inside another value), a name
+# (percent-decoded before matching) with an optional [] suffix, and = or %3D.
+_QS_PARAM = re.compile(
+    r"(?P<sep>[?&;]|%3F|%26)"
+    r"(?P<name>(?:(?!%3[FfDd]|%26)[^=&;#\s?])*?)"
+    r"(?P<eq>=|%3[Dd])",
+    re.I,
 )
+_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s?#@]+@")
+_SECRET_NAME_PARTS = ("key", "token", "secret", "pass", "pwd", "sig", "auth", "session")
+_SECRET_NAMES = {"userid", "uid", "login"}
+
+
+def _is_secret_name(raw: str) -> bool:
+    name = urllib.parse.unquote(raw).lower()
+    while name.endswith("[]"):
+        name = name[:-2]
+    name = name.replace("-", "").replace("_", "")
+    return name in _SECRET_NAMES or any(part in name for part in _SECRET_NAME_PARTS)
 
 
 def _redact_url(value: Any) -> str:
-    """Return str(value) with secret query-string values replaced by REDACTED (for logging only)."""
-    return _SECRET_QS.sub(r"\1REDACTED", str(value))
+    """Return str(value) with secret query values and URL userinfo replaced by REDACTED (logging only)."""
+    text = _USERINFO.sub(r"\1REDACTED@", str(value))
+    out = []
+    pos = 0
+    while True:
+        m = _QS_PARAM.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:m.end()])
+        pos = m.end()
+        if not _is_secret_name(m.group("name")):
+            continue  # keep scanning inside the value: it may hold a nested URL
+        nested = m.group("sep").startswith("%")
+        end = pos
+        while end < len(text) and text[end] not in "&#" and not text[end].isspace():
+            if nested and text.startswith("%26", end):
+                break
+            end += 1
+        out.append("REDACTED")
+        pos = end
+    return "".join(out)
 
 
 CHALLENGE_RE = re.compile(
@@ -1570,11 +1606,26 @@ class SmartProxyAddon:
                 [(b"Content-Type", b"text/plain"), (b"Connection", b"close")],
             )
 
+    @staticmethod
+    def _access_log(flow: mitm_http.HTTPFlow, outcome: str) -> None:
+        # Replaces mitmdump's built-in flow printer (disabled with flow_detail=0), which
+        # logs full URLs including secret query values.
+        try:
+            started = flow.metadata.get("start_time")
+            duration_ms = int((time.monotonic() - started) * 1000) if started else -1
+            logger.info(
+                f"[SmartProxy] {flow.request.method} {_redact_url(flow.request.url)} -> {outcome} {duration_ms}ms"
+            )
+        except Exception:
+            pass
+
     async def response(self, flow: mitm_http.HTTPFlow) -> None:
-        pass
+        if flow.response is not None:
+            self._access_log(flow, str(flow.response.status_code))
 
     async def error(self, flow: mitm_http.HTTPFlow) -> None:
-        pass
+        err = flow.error.msg if flow.error is not None else "error"
+        self._access_log(flow, f"ERR {_redact_url(err)}")
 
 
 addons = [SmartProxyAddon()]
