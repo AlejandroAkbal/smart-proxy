@@ -32,6 +32,17 @@ from mitmproxy.proxy.layers import modes
 logger = logging.getLogger("smart_proxy")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
+# Query-string parameters whose values are credentials; never log them.
+_SECRET_QS = re.compile(
+    r"(?i)([?&;](?:api_?key|key|token|access_token|auth|password|passwd|secret|user_id|login)=)[^&#\s]*"
+)
+
+
+def _redact_url(value: Any) -> str:
+    """Return str(value) with secret query-string values replaced by REDACTED (for logging only)."""
+    return _SECRET_QS.sub(r"\1REDACTED", str(value))
+
+
 CHALLENGE_RE = re.compile(
     rb"captcha|cf-chl|challenge-platform|unusual traffic|temporarily blocked|just a moment|security check|cloudflare-static|turnstile",
     re.I,
@@ -779,7 +790,7 @@ def _background_updater():
         try:
             _refresh_from_sources()
         except Exception as e:
-            logger.warning(f"[SmartProxy] Pool refresh error: {e}")
+            logger.warning(f"[SmartProxy] Pool refresh error: {_redact_url(e)}")
         time.sleep(ADAPTER_REFRESH_INTERVAL)
 
 
@@ -898,7 +909,7 @@ def _decompress_body_safe(
                     return content, False
             return b"".join(chunks), True
     except Exception as e:
-        logger.warning(f"[SmartProxy] Decompression failed for encoding '{enc}': {e}")
+        logger.warning(f"[SmartProxy] Decompression failed for encoding '{enc}': {_redact_url(e)}")
         return content, False
 
     return content, True
@@ -1154,7 +1165,7 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
             else UpstreamFailureKind.DESTINATION
         )
         logger.warning(
-            f"[SmartProxy] Replay upstream {kind.value} failure via {node.key}: {type(e).__name__}: {e}"
+            f"[SmartProxy] Replay upstream {kind.value} failure via {node.key}: {type(e).__name__}: {_redact_url(e)}"
         )
         raise UpstreamFetchError(kind, e) from e
     finally:
@@ -1461,7 +1472,7 @@ class SmartProxyAddon:
                 attempt_timeout = min(REPLAY_TIMEOUT, remaining_budget)
 
             logger.info(
-                f"[SmartProxy] Attempt {attempt} for {method} {flow.request.url} via {node.key} "
+                f"[SmartProxy] Attempt {attempt} for {method} {_redact_url(flow.request.url)} via {node.key} "
                 f"(timeout {attempt_timeout:.1f}s, budget left {remaining_budget:.1f}s)"
             )
 
@@ -1485,7 +1496,7 @@ class SmartProxyAddon:
                 failure_kind = e.kind
                 resp = None
             except Exception as e:
-                logger.warning(f"[SmartProxy] Attempt {attempt} on {node.key} failed: {e}")
+                logger.warning(f"[SmartProxy] Attempt {attempt} on {node.key} failed: {_redact_url(e)}")
                 failure_kind = UpstreamFailureKind.PROXY_CONNECT
                 resp = None
 
