@@ -365,13 +365,10 @@ def test_token_bucket_concurrency():
     ProxyNode.try_consume_token is not internally locked.
     High concurrent threads contending on a single ProxyNode can cause race conditions.
     """
-    node = smart_proxy.ProxyNode(
-        scheme="http",
-        host="1.1.1.1",
-        port=8080,
-        rate_limit_rps=100.0,
-        tokens=10.0,
-        bucket_capacity=10.0
+    node = smart_proxy.ProxyNode(scheme="http", host="1.1.1.1", port=8080)
+    previous_limits = smart_proxy.RATE_LIMITS
+    smart_proxy.RATE_LIMITS = smart_proxy.RateLimitConfig(
+        {"bucket.test": smart_proxy.RateLimit(100.0, 10.0)}
     )
 
     consumed = [0]
@@ -379,14 +376,17 @@ def test_token_bucket_concurrency():
 
     def worker():
         for _ in range(100):
-            if node.try_consume_token():
+            if node.try_consume_token("bucket.test"):
                 with lock:
                     consumed[0] += 1
             time.sleep(0.001)
 
     threads = [threading.Thread(target=worker) for _ in range(10)]
-    for t in threads: t.start()
-    for t in threads: t.join()
+    try:
+        for t in threads: t.start()
+        for t in threads: t.join()
+    finally:
+        smart_proxy.RATE_LIMITS = previous_limits
 
     print(f"  Token bucket consumed {consumed[0]} tokens under concurrency.")
 
