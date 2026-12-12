@@ -47,6 +47,21 @@ class TestPoolCapacity(unittest.TestCase):
     def node(self, **kwargs):
         return smart_proxy.ProxyNode("http", "127.0.0.1", self.server.server_port, **kwargs)
 
+    def limit_destination(self, rps, burst=1.0, max_wait=None):
+        limits = smart_proxy.RateLimitConfig({"destination.test": smart_proxy.RateLimit(rps, burst)})
+        limits_patch = patch.object(smart_proxy, "RATE_LIMITS", limits)
+        limits_patch.start()
+        self.addCleanup(limits_patch.stop)
+        if max_wait is not None:
+            wait_patch = patch.object(smart_proxy, "RATE_LIMIT_MAX_WAIT", max_wait)
+            wait_patch.start()
+            self.addCleanup(wait_patch.stop)
+
+    def drained_node(self, **kwargs):
+        node = self.node(**kwargs)
+        node.token_buckets["destination.test"] = smart_proxy.TokenBucket(0.0, time.time())
+        return node
+
     def flow(self, method="GET", domain="destination.test"):
         flow = MagicMock()
         flow.request.method = method
@@ -204,7 +219,8 @@ class TestPoolCapacity(unittest.TestCase):
         self.assertIs(flow.metadata["upstream_proxy"], node)
 
     def test_empty_tokens_do_not_bypass_bucket_and_request_waits_for_refill(self):
-        node = self.node(rate_limit_rps=25.0, tokens=0.0, bucket_capacity=1.0)
+        self.limit_destination(25.0)
+        node = self.drained_node()
         self.pool.update_nodes([node])
         self.pool.set_current_node("destination.test", node)
         self.assertIsNone(self.pool.get_current_or_best("destination.test"))
@@ -373,7 +389,8 @@ class TestPoolCapacity(unittest.TestCase):
         self.assertEqual(node.rate_limit_until["destination.test"], deadline)
 
     def test_long_backoff_escape_still_waits_for_its_token(self):
-        node = self.node(rate_limit_rps=25.0, tokens=0.0, bucket_capacity=1.0)
+        self.limit_destination(25.0)
+        node = self.drained_node()
         self.pool.update_nodes([node])
         self.pool.mark_host_rate_limit(node, "destination.test", retry_after_s=86400)
         flow = self.flow()
@@ -384,7 +401,8 @@ class TestPoolCapacity(unittest.TestCase):
         self.assertEqual(len(self.server.requests), 1)
 
     def test_long_backoff_escape_does_not_preempt_healthy_token_wait(self):
-        healthy = self.node(rate_limit_rps=0.05, tokens=0.0, bucket_capacity=1.0)
+        self.limit_destination(0.05)
+        healthy = self.drained_node()
         long_backoff = smart_proxy.ProxyNode("http", "127.0.0.1", self.server.server_port + 1)
         self.pool.update_nodes([healthy, long_backoff])
         self.pool.mark_host_rate_limit(long_backoff, "destination.test", retry_after_s=86400)
@@ -392,8 +410,9 @@ class TestPoolCapacity(unittest.TestCase):
         start = time.monotonic()
         with patch.object(smart_proxy, "GLOBAL_REQUEST_TIMEOUT", 1.2):
             asyncio.run(smart_proxy.SmartProxyAddon().request(flow))
-        self.assertEqual(flow.response.status_code, 504)
-        self.assertLess(time.monotonic() - start, 1.5)
+        # The healthy node needs ~20s for a token, beyond RATE_LIMIT_MAX_WAIT: fail fast.
+        self.assertEqual(flow.response.status_code, 429)
+        self.assertLess(time.monotonic() - start, 0.5)
         self.assertEqual(self.server.requests, [])
         self.assertEqual(long_backoff.failure_count, 0)
 
@@ -447,7 +466,9 @@ class TestPoolCapacity(unittest.TestCase):
         self.assertEqual(self.server.requests, [])
 
     def test_token_wait_stops_at_global_deadline(self):
-        node = self.node(rate_limit_rps=0.05, tokens=0.0, bucket_capacity=1.0)
+        # A max wait above the global budget restores the old queue-until-504 behaviour.
+        self.limit_destination(0.05, max_wait=60.0)
+        node = self.drained_node()
         self.pool.update_nodes([node])
         flow = self.flow()
         start = time.monotonic()

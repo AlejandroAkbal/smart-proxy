@@ -455,9 +455,10 @@ def test_concurrent_race_conditions():
     )
 
     # 2.2 Token Bucket Concurrency
-    node = smart_proxy.ProxyNode(
-        scheme="http", host="10.0.0.1", port=8080,
-        rate_limit_rps=10.0, bucket_capacity=5.0, tokens=5.0
+    node = smart_proxy.ProxyNode(scheme="http", host="10.0.0.1", port=8080)
+    previous_limits = smart_proxy.RATE_LIMITS
+    smart_proxy.RATE_LIMITS = smart_proxy.RateLimitConfig(
+        {"bucket.test": smart_proxy.RateLimit(10.0, 5.0)}
     )
     consumed_count = 0
     consume_lock = threading.Lock()
@@ -466,16 +467,19 @@ def test_concurrent_race_conditions():
         nonlocal consumed_count
         for _ in range(50):
             # Inside pool lock or node direct test
-            if node.try_consume_token():
+            if node.try_consume_token("bucket.test"):
                 with consume_lock:
                     consumed_count += 1
             time.sleep(0.001)
 
     t_list = [threading.Thread(target=token_consumer) for _ in range(20)]
-    for t in t_list:
-        t.start()
-    for t in t_list:
-        t.join()
+    try:
+        for t in t_list:
+            t.start()
+        for t in t_list:
+            t.join()
+    finally:
+        smart_proxy.RATE_LIMITS = previous_limits
 
     # In ~0.05s at 10 rps with initial 5 tokens, should consume at most initial capacity + generated (~6-8 tokens)
     passed = 5 <= consumed_count <= 10
