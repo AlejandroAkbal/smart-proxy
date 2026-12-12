@@ -88,7 +88,7 @@ python3 test_smart_proxy_stress_fuzz.py
 | `REPLAY_TIMEOUT` | `20.0` | Upstream socket timeout for in-flight replay (seconds) |
 | `UPSTREAM_CONNECT_TIMEOUT`| `10.0` | Upstream TCP/CONNECT handshake timeout (seconds) |
 | `RATE_LIMITS` | `""` | Per-domain token buckets applied per upstream node: `domain=rps[:burst],...`, e.g. `e621.net=1.5:5,e926.net=1.5:5`. Burst defaults to 5; `0` rps exempts a domain from the default. |
-| `RATE_LIMIT_DEFAULT` | `RATE_LIMIT_RPS` | `rps[:burst]` for domains without a `RATE_LIMITS` rule. `0` means unlimited. |
+| `RATE_LIMIT_DEFAULT` | `RATE_LIMIT_RPS` | `rps[:burst]` for domains without a `RATE_LIMITS` rule. `0` means unlimited; otherwise rps must be >= 0.001. |
 | `RATE_LIMIT_RPS` | `0` | Legacy default rate (burst 5), used only when `RATE_LIMIT_DEFAULT` is unset. Now applied per (node, domain) instead of one bucket per node. |
 | `RATE_LIMIT_MAX_WAIT` | `2.0` | Longest a request queues for a token (seconds) before the proxy answers `429` with `Retry-After` and `X-Smart-Proxy-Rate-Limited`. |
 

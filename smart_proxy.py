@@ -68,6 +68,7 @@ UPSTREAM_PROXIES_ENV = os.environ.get("UPSTREAM_PROXIES", "")
 
 
 DEFAULT_RATE_LIMIT_BURST = 5.0
+MIN_RATE_LIMIT_RPS = 0.001  # keeps token waits (1 / rps) finite and Retry-After sane
 _RATE_LIMIT_PATTERN_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)*$")
 
 
@@ -96,6 +97,8 @@ def _parse_rate_spec(spec: str) -> RateLimit:
     burst = float(burst_text) if sep else DEFAULT_RATE_LIMIT_BURST
     if not (math.isfinite(rps) and math.isfinite(burst)) or rps < 0:
         raise ValueError(f"invalid rate spec {spec!r}")
+    if 0 < rps < MIN_RATE_LIMIT_RPS:
+        raise ValueError(f"rps must be 0 (unlimited) or >= {MIN_RATE_LIMIT_RPS:g} in {spec!r}")
     if rps > 0 and burst < 1.0:
         raise ValueError(f"burst must be >= 1 in {spec!r}")
     return RateLimit(rps, burst)
@@ -322,6 +325,8 @@ class ProxyNode:
         limit = RATE_LIMITS.for_domain(domain)
         if limit.unlimited:
             return 0.0
+        if not self._has_bucket_slot(domain, now):
+            return 1.0 / limit.rps
         return max(0.0, 1.0 - self._tokens_at(domain, limit, now)) / limit.rps
 
     def try_consume_token(self, domain: str) -> bool:
@@ -330,24 +335,23 @@ class ProxyNode:
             return True
         now = time.time()
         tokens = self._tokens_at(domain, limit, now)
-        if tokens < 1.0:
+        if tokens < 1.0 or not self._has_bucket_slot(domain, now):
             return False
-        if domain not in self.token_buckets and len(self.token_buckets) >= MAX_TOKEN_BUCKETS_PER_NODE:
-            self._prune_token_buckets(now)
         self.token_buckets[domain] = TokenBucket(tokens - 1.0, now)
         return True
 
-    def _prune_token_buckets(self, now: float) -> None:
-        # A refilled bucket is indistinguishable from a missing one, so drop those first.
+    def _has_bucket_slot(self, domain: str, now: float) -> bool:
+        """Bounds bucket storage without erasing token debt: only refilled buckets are dropped,
+        and a new domain is denied while every stored bucket still owes tokens."""
+        if domain in self.token_buckets or len(self.token_buckets) < MAX_TOKEN_BUCKETS_PER_NODE:
+            return True
         kept = {}
-        for domain, bucket in self.token_buckets.items():
-            limit = RATE_LIMITS.for_domain(domain)
-            if not limit.unlimited and self._tokens_at(domain, limit, now) < limit.burst:
-                kept[domain] = bucket
-        if len(kept) >= MAX_TOKEN_BUCKETS_PER_NODE:
-            for domain in sorted(kept, key=lambda d: kept[d].updated)[:100]:
-                kept.pop(domain)
+        for key, bucket in self.token_buckets.items():
+            limit = RATE_LIMITS.for_domain(key)
+            if not limit.unlimited and self._tokens_at(key, limit, now) < limit.burst:
+                kept[key] = bucket
         self.token_buckets = kept
+        return len(kept) < MAX_TOKEN_BUCKETS_PER_NODE
 
     def record_success(self, duration_ms: float, domain: Optional[str] = None):
         self.health_generation += 1

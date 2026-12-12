@@ -23,11 +23,14 @@ class TestRateLimitConfigParsing(unittest.TestCase):
         })
 
     def test_invalid_entries_are_logged_and_ignored(self):
-        bad = "e621.net=1.5:5,noequals,gelbooru.com=fast,=1,x y.com=1,neg.com=-1,tiny.com=1:0.5,inf.com=inf"
+        bad = (
+            "e621.net=1.5:5,noequals,gelbooru.com=fast,=1,x y.com=1,neg.com=-1,"
+            "tiny.com=1:0.5,inf.com=inf,slow.com=1e-320:1"
+        )
         with self.assertLogs("smart_proxy", level="WARNING") as logs:
             rules = RateLimitConfig.parse_rules(bad)
         self.assertEqual(rules, {"e621.net": RateLimit(1.5, 5.0)})
-        self.assertEqual(len(logs.records), 7)
+        self.assertEqual(len(logs.records), 8)
         self.assertTrue(all("Ignoring invalid RATE_LIMITS entry" in r.getMessage() for r in logs.records))
 
     def test_suffix_matching_prefers_longest_pattern(self):
@@ -119,12 +122,22 @@ class TestPerDomainBuckets(unittest.TestCase):
             self.assertEqual(sum(node.try_consume_token("paheal.net") for _ in range(10)), 2)
             self.assertEqual(sum(node.try_consume_token("gelbooru.com") for _ in range(10)), 2)
 
-    def test_token_buckets_stay_bounded(self):
-        with patch.object(smart_proxy, "RATE_LIMITS", RateLimitConfig(default=RateLimit(1.0, 2.0))):
+    def test_token_buckets_stay_bounded_and_drop_only_refilled_buckets(self):
+        limit = smart_proxy.MAX_TOKEN_BUCKETS_PER_NODE
+        with patch.object(smart_proxy, "RATE_LIMITS", RateLimitConfig(default=RateLimit(0.001, 1.0))):
             node = smart_proxy.ProxyNode("http", "10.0.0.1", 8080)
-            for i in range(smart_proxy.MAX_TOKEN_BUCKETS_PER_NODE + 50):
+            for i in range(limit):
                 self.assertTrue(node.try_consume_token(f"d{i}.test"))
-            self.assertLessEqual(len(node.token_buckets), smart_proxy.MAX_TOKEN_BUCKETS_PER_NODE)
+            # Every bucket still owes tokens: a new domain is denied, nothing is evicted.
+            self.assertFalse(node.try_consume_token("new.test"))
+            self.assertGreater(node.seconds_to_token("new.test", time.time()), 0.0)
+            self.assertEqual(len(node.token_buckets), limit)
+            self.assertFalse(node.try_consume_token("d0.test"))
+            # Once a bucket has refilled it can be dropped to make room.
+            node.token_buckets["d0.test"] = smart_proxy.TokenBucket(1.0, time.time())
+            self.assertTrue(node.try_consume_token("new.test"))
+            self.assertLessEqual(len(node.token_buckets), limit)
+            self.assertNotIn("d0.test", node.token_buckets)
 
 
 class TestRateLimitFailFast(unittest.TestCase):
