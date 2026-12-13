@@ -213,7 +213,7 @@ class ProxyNode:
         if rps <= 0:
             return True
         now = time.time()
-        tokens = min(burst, tokens + (now - updated) * rps)
+        tokens = min(burst, tokens + max(0.0, now - updated) * rps)
         granted = tokens >= 1.0
         tokens -= granted
         if domain in RATE_LIMITS:
