@@ -67,13 +67,12 @@ class TestRateLimitRequests(unittest.TestCase):
     def test_reject_is_503_with_retry_after_and_does_not_bench_node(self):
         node = self.limited(rps=0.25, max_wait=2.0)
         with self.assertLogs("smart_proxy", level="WARNING") as logs:
-            flow, elapsed = self.run_request()
+            flow, _ = self.run_request()
         self.assertEqual(flow.response.status_code, 503)
         self.assertEqual(flow.response.headers["Retry-After"], "4")
-        self.assertLess(elapsed, 0.5)
         self.assertEqual(self.server.requests, [])
         self.assertEqual(node.failure_count, 0)
-        self.assertIn(f"Rate-limit reject domain={LIMITED}", "\n".join(logs.output))
+        self.assertIn(f"Rate-limit reject domain={LIMITED} waited=0.00s", "\n".join(logs.output))
 
     def test_short_wait_is_served_and_logged(self):
         self.limited(rps=2.0, max_wait=2.0)  # the next token is 0.5s away
@@ -85,9 +84,11 @@ class TestRateLimitRequests(unittest.TestCase):
 
     def test_wait_beyond_max_wait_fails_fast(self):
         self.limited(rps=1.0, max_wait=0.5)  # the next token is 1s away
-        flow, elapsed = self.run_request()
+        with self.assertLogs("smart_proxy", level="WARNING") as logs:
+            flow, _ = self.run_request()
         self.assertEqual(flow.response.status_code, 503)
-        self.assertLess(elapsed, 0.2)
+        self.assertIn("waited=0.00s", "\n".join(logs.output))  # rejected without sleeping
+
 
 if __name__ == "__main__":
     unittest.main()
