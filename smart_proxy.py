@@ -67,127 +67,10 @@ PROXY_AUTH = os.environ.get("PROXY_AUTH", "")
 UPSTREAM_PROXIES_ENV = os.environ.get("UPSTREAM_PROXIES", "")
 
 
-DEFAULT_RATE_LIMIT_BURST = 5.0
-MIN_RATE_LIMIT_RPS = 0.001  # keeps token waits (1 / rps) finite and Retry-After sane
-_RATE_LIMIT_PATTERN_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)*$")
-
-
-@dataclass(frozen=True)
-class RateLimit:
-    """Token-bucket settings for one (node, domain) pair. rps <= 0 means unlimited."""
-
-    rps: float
-    burst: float = DEFAULT_RATE_LIMIT_BURST
-
-    @property
-    def unlimited(self) -> bool:
-        return self.rps <= 0
-
-    def describe(self) -> str:
-        return "unlimited" if self.unlimited else f"{self.rps:g}:{self.burst:g}"
-
-
-UNLIMITED_RATE = RateLimit(0.0)
-
-
-def _parse_rate_spec(spec: str) -> RateLimit:
-    """Parses `rps[:burst]`, for example `1.5:5` or `2`."""
-    rps_text, sep, burst_text = spec.strip().partition(":")
-    rps = float(rps_text)
-    burst = float(burst_text) if sep else DEFAULT_RATE_LIMIT_BURST
-    if not (math.isfinite(rps) and math.isfinite(burst)) or rps < 0:
-        raise ValueError(f"invalid rate spec {spec!r}")
-    if 0 < rps < MIN_RATE_LIMIT_RPS:
-        raise ValueError(f"rps must be 0 (unlimited) or >= {MIN_RATE_LIMIT_RPS:g} in {spec!r}")
-    if rps > 0 and burst < 1.0:
-        raise ValueError(f"burst must be >= 1 in {spec!r}")
-    return RateLimit(rps, burst)
-
-
-class RateLimitConfig:
-    """Per-domain token-bucket limits, applied per upstream node.
-
-    Patterns are matched against the proxy's grouping domain (see _extract_root_domain, so
-    `static1.e621.net` is looked up as `e621.net`). A pattern matches the domain itself and any
-    domain ending in `.<pattern>`; a leading `*.` is accepted and means the same thing. The
-    longest matching pattern wins, and domains without a match use `default`.
-    """
-
-    def __init__(self, rules: Optional[dict[str, RateLimit]] = None, default: RateLimit = UNLIMITED_RATE):
-        self.rules = dict(rules or {})
-        self.default = default
-        self._ordered = sorted(self.rules.items(), key=lambda item: len(item[0]), reverse=True)
-
-    def for_domain(self, domain: str) -> RateLimit:
-        domain = (domain or "").lower().strip(".")
-        for pattern, limit in self._ordered:
-            if domain == pattern or domain.endswith("." + pattern):
-                return limit
-        return self.default
-
-    def describe(self) -> str:
-        rules = ", ".join(f"{pattern}={limit.describe()}" for pattern, limit in self.rules.items())
-        return f"rules=[{rules or 'none'}] default={self.default.describe()}"
-
-    @staticmethod
-    def parse_rules(raw: str) -> dict[str, RateLimit]:
-        """Parses `pattern=rps[:burst],...`; invalid entries are logged and skipped."""
-        rules: dict[str, RateLimit] = {}
-        for entry in (raw or "").split(","):
-            entry = entry.strip()
-            if not entry:
-                continue
-            pattern, sep, spec = entry.partition("=")
-            pattern = pattern.strip().lower()
-            if pattern.startswith("*."):
-                pattern = pattern[2:]
-            pattern = pattern.strip(".")
-            try:
-                if not sep or not _RATE_LIMIT_PATTERN_RE.match(pattern):
-                    raise ValueError("expected domain=rps[:burst]")
-                rules[pattern] = _parse_rate_spec(spec)
-            except ValueError as e:
-                logger.warning(f"[SmartProxy] Ignoring invalid RATE_LIMITS entry {entry!r}: {e}")
-        return rules
-
-    @classmethod
-    def from_env(cls, env=None) -> "RateLimitConfig":
-        env = os.environ if env is None else env
-        default = UNLIMITED_RATE
-        legacy = env.get("RATE_LIMIT_RPS", "").strip()
-        if legacy:
-            try:
-                default = _parse_rate_spec(legacy)
-            except ValueError as e:
-                logger.warning(f"[SmartProxy] Ignoring invalid RATE_LIMIT_RPS {legacy!r}: {e}")
-        default_raw = env.get("RATE_LIMIT_DEFAULT", "").strip()
-        if default_raw:
-            try:
-                default = _parse_rate_spec(default_raw)
-            except ValueError as e:
-                logger.warning(f"[SmartProxy] Ignoring invalid RATE_LIMIT_DEFAULT {default_raw!r}: {e}")
-        return cls(cls.parse_rules(env.get("RATE_LIMITS", "")), default)
-
-
-def _parse_max_wait(raw: Optional[str], fallback: float = 2.0) -> float:
-    if raw is None or not raw.strip():
-        return fallback
-    try:
-        value = float(raw)
-        if not math.isfinite(value):
-            raise ValueError("not finite")
-        return max(0.0, value)
-    except ValueError:
-        logger.warning(f"[SmartProxy] Ignoring invalid RATE_LIMIT_MAX_WAIT {raw!r}; using {fallback:g}s")
-        return fallback
-
-
-# RATE_LIMITS="e621.net=1.5:5,e926.net=1.5:5" caps those domains per node. RATE_LIMIT_DEFAULT
-# (falling back to the legacy RATE_LIMIT_RPS) applies to every other domain; 0 means unlimited.
-RATE_LIMITS = RateLimitConfig.from_env()
-# Longest a request may queue for a rate-limit token before the proxy answers 429.
-RATE_LIMIT_MAX_WAIT = _parse_max_wait(os.environ.get("RATE_LIMIT_MAX_WAIT"))
-logger.info(f"[SmartProxy] Rate limits: {RATE_LIMITS.describe()} max_wait={RATE_LIMIT_MAX_WAIT:g}s")
+RATE_LIMIT_RPS = float(os.environ.get("RATE_LIMIT_RPS", "0"))
+MIN_RATE_LIMIT_RPS = 0.01  # keeps 1 / rps and Retry-After finite
+# Longest a request may queue for rate-limit tokens before a 503. Unset: queue until the global budget.
+RATE_LIMIT_MAX_WAIT = float(os.environ.get("RATE_LIMIT_MAX_WAIT") or "inf")
 # Only an otherwise exhausted request may cross a per-domain backoff this far away.
 RATE_LIMIT_ESCAPE_THRESHOLD_SECONDS = max(
     0.0, float(os.environ.get("RATE_LIMIT_ESCAPE_THRESHOLD_SECONDS", "300"))
@@ -250,15 +133,6 @@ def parse_retry_after(
         return None
 
 
-MAX_TOKEN_BUCKETS_PER_NODE = 500
-
-
-@dataclass
-class TokenBucket:
-    tokens: float
-    updated: float
-
-
 @dataclass
 class ProxyNode:
     scheme: str  # "http" | "socks5"
@@ -276,8 +150,13 @@ class ProxyNode:
     health_generation: int = 0
     host_health_generations: dict[str, int] = field(default_factory=dict)
 
-    # Rate limiting: one token bucket per domain, created lazily for limited domains only.
-    token_buckets: dict[str, "TokenBucket"] = field(default_factory=dict)
+    # Rate limiting: one token bucket per node shared by all domains (RATE_LIMIT_RPS), plus a
+    # separate bucket per RATE_LIMITS domain, stored as domain -> (tokens, updated).
+    tokens: float = 5.0
+    last_token_update: float = field(default_factory=time.time)
+    rate_limit_rps: float = RATE_LIMIT_RPS
+    bucket_capacity: float = 5.0
+    domain_buckets: dict[str, tuple[float, float]] = field(default_factory=dict)
     tier: int = PRIMARY_NODE_TIER
     host_failure_counts: dict[str, int] = field(default_factory=dict)
 
@@ -315,43 +194,33 @@ class ProxyNode:
             and not self.is_available_for(domain, now)
         )
 
-    def _tokens_at(self, domain: str, limit: RateLimit, now: float) -> float:
-        bucket = self.token_buckets.get(domain)
-        if bucket is None:
-            return limit.burst
-        return min(limit.burst, bucket.tokens + max(0.0, now - bucket.updated) * limit.rps)
+    def _bucket(self, domain: str) -> tuple[float, float, float, float]:
+        """(tokens, updated, rps, burst) of the bucket that governs domain."""
+        if domain in RATE_LIMITS:
+            rps, burst = RATE_LIMITS[domain]
+            return (*self.domain_buckets.get(domain, (burst, 0.0)), rps, burst)
+        return self.tokens, self.last_token_update, self.rate_limit_rps, self.bucket_capacity
 
-    def seconds_to_token(self, domain: str, now: float) -> float:
-        limit = RATE_LIMITS.for_domain(domain)
-        if limit.unlimited:
+    def seconds_to_token(self, now: float, domain: str = "") -> float:
+        tokens, updated, rps, burst = self._bucket(domain)
+        if rps <= 0:
             return 0.0
-        if not self._has_bucket_slot(domain, now):
-            return 1.0 / limit.rps
-        return max(0.0, 1.0 - self._tokens_at(domain, limit, now)) / limit.rps
+        tokens = min(burst, tokens + max(0.0, now - updated) * rps)
+        return max(0.0, 1.0 - tokens) / rps
 
-    def try_consume_token(self, domain: str) -> bool:
-        limit = RATE_LIMITS.for_domain(domain)
-        if limit.unlimited:
+    def try_consume_token(self, domain: str = "") -> bool:
+        tokens, updated, rps, burst = self._bucket(domain)
+        if rps <= 0:
             return True
         now = time.time()
-        tokens = self._tokens_at(domain, limit, now)
-        if tokens < 1.0 or not self._has_bucket_slot(domain, now):
-            return False
-        self.token_buckets[domain] = TokenBucket(tokens - 1.0, now)
-        return True
-
-    def _has_bucket_slot(self, domain: str, now: float) -> bool:
-        """Bounds bucket storage without erasing token debt: only refilled buckets are dropped,
-        and a new domain is denied while every stored bucket still owes tokens."""
-        if domain in self.token_buckets or len(self.token_buckets) < MAX_TOKEN_BUCKETS_PER_NODE:
-            return True
-        kept = {}
-        for key, bucket in self.token_buckets.items():
-            limit = RATE_LIMITS.for_domain(key)
-            if not limit.unlimited and self._tokens_at(key, limit, now) < limit.burst:
-                kept[key] = bucket
-        self.token_buckets = kept
-        return len(kept) < MAX_TOKEN_BUCKETS_PER_NODE
+        tokens = min(burst, tokens + (now - updated) * rps)
+        granted = tokens >= 1.0
+        tokens -= granted
+        if domain in RATE_LIMITS:
+            self.domain_buckets[domain] = (tokens, now)
+        else:
+            self.tokens, self.last_token_update = tokens, now
+        return granted
 
     def record_success(self, duration_ms: float, domain: Optional[str] = None):
         self.health_generation += 1
@@ -470,6 +339,37 @@ def _extract_root_domain(host: str) -> str:
     if len(parts) >= 3 and parts[-2] in {"co", "com", "net", "org", "edu", "gov"} and len(parts[-1]) == 2:
         return ".".join(parts[-3:])
     return ".".join(parts[-2:])
+
+
+def _parse_rate_limits(raw: str) -> dict[str, tuple[float, float]]:
+    """RATE_LIMITS="e621.net=1.5:1" -> {"e621.net": (1.5, 1.0)}. Each listed root domain gets its
+    own token bucket per node; every other domain keeps sharing the RATE_LIMIT_RPS bucket."""
+    limits: dict[str, tuple[float, float]] = {}
+    for entry in filter(None, (part.strip() for part in raw.split(","))):
+        domain, _, spec = (s.strip() for s in entry.lower().partition("="))
+        rps_text, _, burst_text = spec.partition(":")
+        try:
+            rps, burst = float(rps_text), float(burst_text or 1)
+        except ValueError:
+            rps = burst = math.nan
+        if not domain or not (MIN_RATE_LIMIT_RPS <= rps < math.inf and 1 <= burst < math.inf):
+            problem = f"expected domain=rps[:burst] with rps >= {MIN_RATE_LIMIT_RPS:g} and burst >= 1"
+        elif "." not in domain:
+            problem = "a TLD-only rule never matches"
+        elif _extract_root_domain(domain) != domain:
+            problem = f"lookups use the root domain, so this never matches; use {_extract_root_domain(domain)!r}"
+        elif domain in limits:
+            problem = "duplicate rule; keeping the first"
+        else:
+            limits[domain] = (rps, burst)
+            continue
+        logger.warning(f"[SmartProxy] Ignoring RATE_LIMITS entry {entry!r}: {problem}")
+    return limits
+
+
+RATE_LIMITS = _parse_rate_limits(os.environ.get("RATE_LIMITS", ""))
+if RATE_LIMITS or RATE_LIMIT_MAX_WAIT < math.inf:
+    logger.info(f"[SmartProxy] Rate limits: {RATE_LIMITS} max_wait={RATE_LIMIT_MAX_WAIT:g}s")
 
 
 class StickyLatencyPool:
@@ -646,11 +546,10 @@ class StickyLatencyPool:
             and node.rate_limit_until.get(domain, 0.0) - now > RATE_LIMIT_ESCAPE_THRESHOLD_SECONDS
         )
 
-    def next_token(
+    def next_token_wait(
         self, domain: str, exclude_keys: Optional[Set[str]] = None,
         degraded: bool = False, rate_limit_escape: bool = False,
-    ) -> Optional[tuple[float, ProxyNode]]:
-        """Returns (seconds until a token, node) for the soonest candidate in the given tier."""
+    ) -> Optional[float]:
         with self.lock:
             now = time.time()
             untried = [n for n in self.nodes if n.key not in (exclude_keys or set())]
@@ -662,11 +561,7 @@ class StickyLatencyPool:
                 candidates = [n for n in untried if self._can_try_degraded(n, domain, now)]
             else:
                 candidates = [n for n in untried if n.is_available_for(domain, now)]
-            return min(
-                ((n.seconds_to_token(domain, now), n) for n in candidates),
-                key=lambda item: item[0],
-                default=None,
-            )
+            return min((n.seconds_to_token(now, domain) for n in candidates), default=None)
 
     def select_degraded_for(
         self, domain: str, exclude_keys: Optional[Set[str]] = None
@@ -1548,8 +1443,7 @@ class SmartProxyAddon:
 
         attempt = 0
         tried_keys: Set[str] = set()
-        rate_wait_total = 0.0
-        rate_wait_unlogged = 0.0
+        rate_waited = rate_wait_logged = 0.0
 
         while attempt < MAX_ATTEMPTS_PER_REQUEST:
             now = time.monotonic()
@@ -1572,16 +1466,16 @@ class SmartProxyAddon:
                 node = pool.select_candidate_for(domain, exclude_keys=tried_keys)
 
             if not node:
-                nearest = pool.next_token(domain, exclude_keys=tried_keys)
-                if nearest is None:
+                token_wait = pool.next_token_wait(domain, exclude_keys=tried_keys)
+                if token_wait is None:
                     node = pool.select_degraded_for(domain, exclude_keys=tried_keys)
                     if node:
                         logger.info(
                             f"[SmartProxy] No untried healthy node for {domain}; trying cooled {node.key} as last resort."
                         )
                     if not node:
-                        nearest = pool.next_token(domain, exclude_keys=tried_keys, degraded=True)
-                    if not node and nearest is None:
+                        token_wait = pool.next_token_wait(domain, exclude_keys=tried_keys, degraded=True)
+                    if not node and token_wait is None:
                         node = pool.select_rate_limit_escape_for(domain, exclude_keys=tried_keys)
                         if node:
                             logger.info(
@@ -1589,45 +1483,31 @@ class SmartProxyAddon:
                                 f"trying long-backoff {node.key} as final resort."
                             )
                         else:
-                            nearest = pool.next_token(
+                            token_wait = pool.next_token_wait(
                                 domain, exclude_keys=tried_keys, rate_limit_escape=True
                             )
-                if not node and nearest is not None:
-                    token_wait, token_node = nearest
-                    if rate_wait_total + token_wait > RATE_LIMIT_MAX_WAIT:
-                        # Fail fast: holding the caller until the global budget ends in a 504
-                        # is worse than an immediate, retryable 429.
+                if not node and token_wait is not None:
+                    if rate_waited + token_wait > RATE_LIMIT_MAX_WAIT:
                         retry_after = max(1, math.ceil(token_wait))
                         logger.warning(
-                            f"[SmartProxy] Rate-limit reject domain={domain} node={token_node.key} "
-                            f"waited={rate_wait_total:.2f}s next_token={token_wait:.2f}s "
-                            f"max_wait={RATE_LIMIT_MAX_WAIT:g}s retry_after={retry_after}s"
+                            f"[SmartProxy] Rate-limit reject domain={domain} waited={rate_waited:.2f}s "
+                            f"next_token={token_wait:.2f}s retry_after={retry_after}s"
                         )
+                        # 503, not 429: the R34 API answers a 429 by rotating credentials and retrying.
                         flow.response = mitm_http.Response.make(
-                            429,
-                            b"429 Too Many Requests - Smart Proxy: per-domain rate limit reached on all nodes\n",
-                            [
-                                (b"Content-Type", b"text/plain"),
-                                (b"Retry-After", str(retry_after).encode()),
-                                (b"X-Smart-Proxy-Rate-Limited", domain.encode()),
-                                (b"Connection", b"close"),
-                            ],
+                            503,
+                            b"503 Service Unavailable - Smart Proxy: rate limit reached on all nodes\n",
+                            {"Content-Type": "text/plain", "Retry-After": str(retry_after), "Connection": "close"},
                         )
                         return
                     wait = min(max(token_wait, 0.001), 1.0, remaining_budget - 1.0)
                     if wait > 0:
-                        slept_from = time.monotonic()
                         await asyncio.sleep(wait)
-                        slept = time.monotonic() - slept_from
-                        rate_wait_total += slept
-                        rate_wait_unlogged += slept
+                        rate_waited += wait
                         continue
-            if node and rate_wait_unlogged > 0:
-                logger.info(
-                    f"[SmartProxy] Rate-limit wait domain={domain} node={node.key} "
-                    f"waited={rate_wait_unlogged:.2f}s"
-                )
-                rate_wait_unlogged = 0.0
+            if node and rate_waited > rate_wait_logged and domain in RATE_LIMITS:
+                logger.info(f"[SmartProxy] Rate-limit wait domain={domain} node={node.key} waited={rate_waited:.2f}s")
+                rate_wait_logged = rate_waited
             if not node:
                 logger.warning(
                     f"[SmartProxy] All available proxy nodes exhausted for {domain} on attempt {attempt + 1}."
