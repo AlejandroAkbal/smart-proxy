@@ -87,3 +87,9 @@ python3 test_smart_proxy_stress_fuzz.py
 | `MAX_RETRIES` | `3` | Maximum in-flight replay attempts per request |
 | `REPLAY_TIMEOUT` | `20.0` | Upstream socket timeout for in-flight replay (seconds) |
 | `UPSTREAM_CONNECT_TIMEOUT`| `10.0` | Upstream TCP/CONNECT handshake timeout (seconds) |
+| `RATE_LIMIT_RPS` | `0` | Token bucket per node (burst 5) shared by every domain not listed in `RATE_LIMITS`. `0` means unlimited. |
+| `RATE_LIMITS` | `""` | Separate per-node bucket for listed root domains: `domain=rps[:burst],...` (burst defaults to 1), e.g. `e621.net=1.5:1`. Subdomain, TLD-only, duplicate and malformed entries (or rps < 0.01) are logged at startup and ignored. |
+| `RATE_LIMIT_MAX_WAIT` | unset | Longest a request may wait for tokens (seconds) before the proxy answers `503` with `Retry-After`. Unset: wait until the global budget ends in a `504`, as before. |
+
+With `RATE_LIMITS` and `RATE_LIMIT_MAX_WAIT` unset, rate limiting behaves exactly as before. Waits on listed
+domains are logged as `Rate-limit wait`, and rejects as `Rate-limit reject`.
