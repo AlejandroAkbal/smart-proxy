@@ -352,7 +352,7 @@ def _parse_rate_limits(raw: str) -> dict[str, tuple[float, float]]:
             rps, burst = float(rps_text), float(burst_text or 1)
         except ValueError:
             rps = burst = math.nan
-        if not domain or not (MIN_RATE_LIMIT_RPS <= rps < math.inf and 1 <= burst < math.inf):
+        if not re.fullmatch(r"[a-z0-9.-]+", domain) or not (MIN_RATE_LIMIT_RPS <= rps < math.inf and 1 <= burst < math.inf):
             problem = f"expected domain=rps[:burst] with rps >= {MIN_RATE_LIMIT_RPS:g} and burst >= 1"
         elif "." not in domain:
             problem = "a TLD-only rule never matches"
@@ -1502,8 +1502,9 @@ class SmartProxyAddon:
                         return
                     wait = min(max(token_wait, 0.001), 1.0, remaining_budget - 1.0)
                     if wait > 0:
+                        slept_from = time.monotonic()
                         await asyncio.sleep(wait)
-                        rate_waited += wait
+                        rate_waited += time.monotonic() - slept_from
                         continue
             if node and rate_waited > rate_wait_logged and domain in RATE_LIMITS:
                 logger.info(f"[SmartProxy] Rate-limit wait domain={domain} node={node.key} waited={rate_waited:.2f}s")

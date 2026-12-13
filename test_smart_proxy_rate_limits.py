@@ -13,12 +13,12 @@ LIMITED = "destination.test"
 class TestRateLimitParsing(unittest.TestCase):
     def test_valid_rules_and_warnings(self):
         raw = (" E621.net=1.5:1, e926.net=2 ,e621.net=9,static1.e621.net=1,net=1,"
-               "slow.com=0.001,bad.com=fast,inf.com=inf,=1,noequals")
+               "slow.com=0.001,bad.com=fast,inf.com=inf,=1,noequals,e621.net/=1")
         with self.assertLogs("smart_proxy", level="WARNING") as logs:
             limits = smart_proxy._parse_rate_limits(raw)
         self.assertEqual(limits, {"e621.net": (1.5, 1.0), "e926.net": (2.0, 1.0)})
         text = "\n".join(logs.output)
-        self.assertEqual(len(logs.records), 8)
+        self.assertEqual(len(logs.records), 9)
         for needle in ("duplicate rule", "TLD-only", "use 'e621.net'", "rps >= 0.01"):
             self.assertIn(needle, text)
         self.assertEqual(smart_proxy._parse_rate_limits(""), {})
@@ -76,15 +76,15 @@ class TestRateLimitRequests(unittest.TestCase):
         self.assertIn(f"Rate-limit reject domain={LIMITED}", "\n".join(logs.output))
 
     def test_short_wait_is_served_and_logged(self):
-        self.limited(rps=10.0, max_wait=2.0)
+        self.limited(rps=2.0, max_wait=2.0)  # the next token is 0.5s away
         with self.assertLogs("smart_proxy", level="INFO") as logs:
             flow, elapsed = self.run_request()
         self.assertEqual(flow.response.status_code, 200)
-        self.assertGreater(elapsed, 0.05)
+        self.assertGreater(elapsed, 0.2)
         self.assertIn(f"Rate-limit wait domain={LIMITED}", "\n".join(logs.output))
 
     def test_wait_beyond_max_wait_fails_fast(self):
-        self.limited(rps=2.5, max_wait=0.3)  # the next token is 0.4s away
+        self.limited(rps=1.0, max_wait=0.5)  # the next token is 1s away
         flow, elapsed = self.run_request()
         self.assertEqual(flow.response.status_code, 503)
         self.assertLess(elapsed, 0.2)
