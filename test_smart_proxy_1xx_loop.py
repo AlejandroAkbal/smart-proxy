@@ -213,11 +213,18 @@ class TestUpstream1xxHandling(unittest.TestCase):
             raise unittest.SkipTest("openssl binary is required for CONNECT+TLS tests")
         cls._cert_dir = tempfile.mkdtemp(prefix="smart-proxy-tls-unit-")
         cert, key = _create_temp_cert(cls._cert_dir, cn="destination.test")
+        cls._cert_path = cert
+        cls._old_ssl_cert_file = os.environ.get("SSL_CERT_FILE")
+        os.environ["SSL_CERT_FILE"] = cert
         cls.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         cls.tls_context.load_cert_chain(cert, key)
 
     @classmethod
     def tearDownClass(cls):
+        if cls._old_ssl_cert_file is None:
+            os.environ.pop("SSL_CERT_FILE", None)
+        else:
+            os.environ["SSL_CERT_FILE"] = cls._old_ssl_cert_file
         shutil.rmtree(cls._cert_dir, ignore_errors=True)
 
     def setUp(self):
@@ -472,9 +479,10 @@ class TestUpstream1xxHandling(unittest.TestCase):
 class _MitmdumpHarness:
     """Runs real mitmdump with the Dockerfile entrypoint flags and a direct-connect trap."""
 
-    def __init__(self, mitmdump: str, upstream_port: int):
+    def __init__(self, mitmdump: str, upstream_port: int, ssl_cert_file: str | None = None):
         self.mitmdump = mitmdump
         self.upstream_port = upstream_port
+        self.ssl_cert_file = ssl_cert_file
         self.http_port = _pick_port()
         self.socks_port = _pick_port()
         self.tmpdir = tempfile.mkdtemp(prefix="smart-proxy-wire-test-")
@@ -518,6 +526,8 @@ class _MitmdumpHarness:
         env["UPSTREAM_PROXIES"] = f"http://127.0.0.1:{self.upstream_port}"
         env["ADAPTER_URL"] = ""
         env["PROXY_AUTH"] = ""
+        if self.ssl_cert_file:
+            env["SSL_CERT_FILE"] = self.ssl_cert_file
 
         self._log_f = open(self.log_path, "wb")
         self.proc = subprocess.Popen(
@@ -583,6 +593,7 @@ class TestMitmdumpWireRegressions(unittest.TestCase):
             raise unittest.SkipTest("openssl binary is required for CONNECT+TLS wire tests")
         cls._cert_dir = tempfile.mkdtemp(prefix="smart-proxy-tls-wire-")
         cert, key = _create_temp_cert(cls._cert_dir, cn="destination.test")
+        cls.cert_path = cert
         cls.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         cls.tls_context.load_cert_chain(cert, key)
 
@@ -630,7 +641,7 @@ class TestMitmdumpWireRegressions(unittest.TestCase):
             self.tls_context,
         )
         try:
-            with _MitmdumpHarness(self.mitmdump, rogue.port) as harness:
+            with _MitmdumpHarness(self.mitmdump, rogue.port, ssl_cert_file=self.cert_path) as harness:
                 raw_sock = socket.create_connection(("127.0.0.1", harness.http_port), timeout=5.0)
                 raw_sock.settimeout(5.0)
                 try:
@@ -715,7 +726,7 @@ class TestMitmdumpWireRegressions(unittest.TestCase):
 
         upstream = _ConnectTLSUpstream(route_response, self.tls_context)
         try:
-            with _MitmdumpHarness(self.mitmdump, upstream.port) as harness:
+            with _MitmdumpHarness(self.mitmdump, upstream.port, ssl_cert_file=self.cert_path) as harness:
                 client_ctx = ssl.create_default_context(cafile=harness.ca_path)
 
                 # 1. Plain HTTP 200 and 103-then-200
