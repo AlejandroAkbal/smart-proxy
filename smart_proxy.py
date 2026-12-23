@@ -1006,9 +1006,9 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
     target_host = parsed.hostname
     target_port = parsed.port or (443 if is_https else 80)
 
-    headers = dict(flow.request.headers)
-    for h in ["proxy-authorization", "proxy-connection", "connection", "keep-alive", "host", "Host"]:
-        headers.pop(h, None)
+    # Header names keep the client's casing, so match them case-insensitively.
+    dropped = {"proxy-authorization", "proxy-connection", "connection", "keep-alive", "upgrade", "host"}
+    headers = {k: v for k, v in flow.request.headers.items() if k.lower() not in dropped}
     headers["Host"] = target_host
     headers["Connection"] = "close"
 
@@ -1142,12 +1142,10 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
         # synthesized responses. Other 1xx interim statuses are read past in
         # DeadlineHTTPResponse.begin().
         if resp.status == http.client.SWITCHING_PROTOCOLS:
-            kind = UpstreamFailureKind.DESTINATION if is_https else UpstreamFailureKind.PROXY_CONNECT
-            logger.warning(
-                f"[SmartProxy] Rejected unsupported HTTP {resp.status} response via {node.key} ({kind.value})"
-            )
+            # The origin or the upstream may have sent it, so cool down this site only.
+            logger.warning(f"[SmartProxy] Rejected unsupported HTTP {resp.status} response via {node.key}")
             raise UpstreamFetchError(
-                kind,
+                UpstreamFailureKind.DESTINATION,
                 ValueError(f"Unsupported HTTP {resp.status} response from upstream"),
             )
         raw_content = _read_with_deadline(

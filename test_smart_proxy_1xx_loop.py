@@ -230,7 +230,7 @@ class TestUpstream1xxHandling(unittest.TestCase):
         smart_proxy.pool.nodes = self.old_nodes
         smart_proxy.pool.current_nodes = self.old_current
 
-    def test_plain_http_101_quarantines_proxy_globally_and_retries_healthy_node(self):
+    def test_plain_http_101_cools_down_site_only_and_retries_healthy_node(self):
         rogue = _RawHTTPUpstream(b"HTTP/1.1 101 Switching Protocols\r\nConnection: close\r\n\r\n")
         healthy = _RawHTTPUpstream(
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
@@ -246,8 +246,9 @@ class TestUpstream1xxHandling(unittest.TestCase):
             self.assertIsNotNone(flow.response)
             self.assertEqual(flow.response.status_code, 200)
             self.assertEqual(flow.response.content, b"OK")
-            self.assertGreater(rogue_node.failure_count, 0)
-            self.assertGreater(rogue_node.global_cooldown_until, time.time())
+            self.assertEqual(rogue_node.failure_count, 0)
+            self.assertEqual(rogue_node.global_cooldown_until, 0.0)
+            self.assertGreater(rogue_node.host_cooldowns.get("destination.test", 0.0), time.time())
             self.assertEqual(smart_proxy.pool.current_nodes.get("destination.test"), healthy_node)
         finally:
             rogue.close()
@@ -265,9 +266,37 @@ class TestUpstream1xxHandling(unittest.TestCase):
             self.assertIsNotNone(flow.response)
             self.assertEqual(flow.response.status_code, 504)
             self.assertNotEqual(flow.response.status_code, 101)
-            self.assertGreater(rogue_node.global_cooldown_until, time.time())
+            self.assertEqual(rogue_node.global_cooldown_until, 0.0)
+            self.assertGreater(rogue_node.host_cooldowns.get("destination.test", 0.0), time.time())
         finally:
             rogue.close()
+
+    def test_hop_by_hop_headers_are_not_forwarded_in_any_casing(self):
+        seen = []
+
+        def capture(conn, req, _stop):
+            seen.append(req.lower())
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+
+        upstream = _RawHTTPUpstream(capture)
+        try:
+            smart_proxy.pool.nodes = [smart_proxy.ProxyNode("http", "127.0.0.1", upstream.port)]
+            for upgrade, auth in (("Upgrade", "Proxy-Authorization"), ("upgrade", "proxy-authorization")):
+                with self.subTest(upgrade=upgrade):
+                    seen.clear()
+                    flow = _make_flow("http://destination.test/item")
+                    flow.request.headers[upgrade] = "websocket"
+                    flow.request.headers[auth] = "Basic dGVzdDp0ZXN0"
+                    flow.request.headers["X-Keep"] = "yes"
+                    asyncio.run(smart_proxy.SmartProxyAddon().request(flow))
+                    self.assertEqual(flow.response.status_code, 200)
+                    self.assertEqual(len(seen), 1)
+                    self.assertNotIn(b"\r\nupgrade:", seen[0])
+                    self.assertNotIn(b"proxy-authorization:", seen[0])
+                    self.assertIn(b"\r\nx-keep: yes", seen[0])
+                    self.assertEqual(seen[0].count(b"\r\nhost:"), 1)
+        finally:
+            upstream.close()
 
     def test_https_connect_tls_101_is_rejected_with_domain_scoped_quarantine(self):
         rogue = _ConnectTLSUpstream(
