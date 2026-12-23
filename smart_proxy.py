@@ -1101,6 +1101,19 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
         if conn.sock:
             conn.sock.settimeout(check_deadline())
         resp = conn.getresponse()
+        # This proxy terminates upstream sockets per request and does not support
+        # HTTP 1xx interim responses or 101 protocol upgrades. Passing 101 to
+        # mitmproxy upgrades HttpStream into TCPLayer/WebsocketLayer, bypassing the
+        # upstream pool and looping on synthesized responses.
+        if 100 <= resp.status < 200:
+            kind = UpstreamFailureKind.DESTINATION if is_https else UpstreamFailureKind.PROXY_CONNECT
+            logger.warning(
+                f"[SmartProxy] Rejected unsupported HTTP {resp.status} response via {node.key} ({kind.value})"
+            )
+            raise UpstreamFetchError(
+                kind,
+                ValueError(f"Unsupported HTTP {resp.status} response from upstream"),
+            )
         raw_content = _read_with_deadline(
             resp,
             timeout=check_deadline(),
@@ -1110,7 +1123,7 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
         )
 
         is_head = flow.request.method.upper() == "HEAD"
-        is_empty_status = resp.status in (204, 304) or (100 <= resp.status < 200)
+        is_empty_status = resp.status in (204, 304)
         orig_clen = resp.getheader("content-length")
         enc_header = resp.getheader("content-encoding")
 
@@ -1143,6 +1156,8 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
         if (is_head or is_empty_status) and orig_clen is not None:
             res.headers["content-length"] = orig_clen
         return res
+    except UpstreamFetchError:
+        raise
     except Exception as e:
         cancelled = bool(client_id and _active_addon and _active_addon.is_client_cancelled(client_id))
         tunnel_auth_failure = proxy_connected and str(e).startswith("Tunnel connection failed: 407 ")
@@ -1487,6 +1502,16 @@ class SmartProxyAddon:
             except Exception as e:
                 logger.warning(f"[SmartProxy] Attempt {attempt} on {node.key} failed: {e}")
                 failure_kind = UpstreamFailureKind.PROXY_CONNECT
+                resp = None
+
+            if resp is not None and 100 <= resp.status_code < 200:
+                is_https = urllib.parse.urlsplit(flow.request.url).scheme.lower() == "https"
+                failure_kind = (
+                    UpstreamFailureKind.DESTINATION if is_https else UpstreamFailureKind.PROXY_CONNECT
+                )
+                logger.warning(
+                    f"[SmartProxy] Rejected unsupported HTTP {resp.status_code} response via {node.key} ({failure_kind.value})"
+                )
                 resp = None
 
             if resp is not None:
