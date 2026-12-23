@@ -70,6 +70,13 @@ UPSTREAM_PROXIES_ENV = os.environ.get("UPSTREAM_PROXIES", "")
 
 
 RATE_LIMIT_RPS = float(os.environ.get("RATE_LIMIT_RPS", "0"))
+MIN_RATE_LIMIT_RPS = 0.01  # keeps 1 / rps and Retry-After finite
+# Longest a request may queue for rate-limit tokens before a 503. Unset: queue until the global budget.
+RATE_LIMIT_MAX_WAIT = float(os.environ.get("RATE_LIMIT_MAX_WAIT") or "inf")
+MAX_DOMAIN_BUCKETS = 500
+MAX_STICKY_DOMAINS = 2000
+WORKER_MAX_THREADS = max(32, int(os.environ.get("WORKER_MAX_THREADS", "128")))
+ADAPTER_MAX_INFLIGHT = max(1, int(os.environ.get("ADAPTER_MAX_INFLIGHT", "4")))
 # Only an otherwise exhausted request may cross a per-domain backoff this far away.
 RATE_LIMIT_ESCAPE_THRESHOLD_SECONDS = max(
     0.0, float(os.environ.get("RATE_LIMIT_ESCAPE_THRESHOLD_SECONDS", "300"))
@@ -149,13 +156,17 @@ class ProxyNode:
     health_generation: int = 0
     host_health_generations: dict[str, int] = field(default_factory=dict)
 
-    # Rate limiting: token bucket
+    # Rate limiting: per-(node, domain) token buckets using RATE_LIMITS override or RATE_LIMIT_RPS default.
     tokens: float = 5.0
     last_token_update: float = field(default_factory=time.time)
     rate_limit_rps: float = RATE_LIMIT_RPS
     bucket_capacity: float = 5.0
+    domain_buckets: dict[str, tuple[float, float]] = field(default_factory=dict)
     tier: int = PRIMARY_NODE_TIER
     host_failure_counts: dict[str, int] = field(default_factory=dict)
+    host_failure_waves: dict[str, int] = field(default_factory=dict)
+    in_flight: int = 0
+    _token_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @property
     def key(self) -> str:
@@ -191,32 +202,83 @@ class ProxyNode:
             and not self.is_available_for(domain, now)
         )
 
-    def seconds_to_token(self, now: float) -> float:
-        if self.rate_limit_rps <= 0:
-            return 0.0
-        tokens = min(self.bucket_capacity, self.tokens + max(0.0, now - self.last_token_update) * self.rate_limit_rps)
-        return max(0.0, 1.0 - tokens) / self.rate_limit_rps
+    def _bucket_params(self, domain: str) -> tuple[float, float]:
+        """(rps, burst) governing domain on this node."""
+        if domain in RATE_LIMITS:
+            return RATE_LIMITS[domain]
+        return self.rate_limit_rps, self.bucket_capacity
 
-    def try_consume_token(self) -> bool:
-        if self.rate_limit_rps <= 0:
-            return True
-        now = time.time()
-        elapsed = now - self.last_token_update
-        self.last_token_update = now
-        self.tokens = min(self.bucket_capacity, self.tokens + (elapsed * self.rate_limit_rps))
-        if self.tokens >= 1.0:
-            self.tokens -= 1.0
-            return True
-        return False
+    def _bucket_state(self, domain: str, burst: float) -> tuple[float, float]:
+        if domain:
+            state = self.domain_buckets.get(domain)
+            if state is not None:
+                return state
+            if domain in RATE_LIMITS:
+                return burst, 0.0
+            return min(self.tokens, burst), self.last_token_update
+        return self.tokens, self.last_token_update
+
+    def _prune_domain_buckets(self, now: float) -> None:
+        active: dict[str, tuple[float, float, float]] = {}
+        for dom, (tok, updated) in self.domain_buckets.items():
+            rps, burst = self._bucket_params(dom)
+            if rps <= 0:
+                continue
+            refilled = min(burst, tok + max(0.0, now - updated) * rps)
+            if refilled < burst:
+                active[dom] = (refilled, now, (burst - refilled) / max(rps, MIN_RATE_LIMIT_RPS))
+        if len(active) >= MAX_DOMAIN_BUCKETS:
+            # Drop the entries closest to full refill to keep memory strictly bounded.
+            drop_keys = sorted(active, key=lambda d: active[d][2])[:100]
+            for d in drop_keys:
+                active.pop(d, None)
+        self.domain_buckets = {dom: (tok, updated) for dom, (tok, updated, _) in active.items()}
+
+    def seconds_to_token(self, now: float, domain: str = "") -> float:
+        with self._token_lock:
+            rps, burst = self._bucket_params(domain)
+            if rps <= 0:
+                return 0.0
+            tokens, updated = self._bucket_state(domain, burst)
+            refilled = min(burst, tokens + max(0.0, now - updated) * rps)
+            return max(0.0, 1.0 - refilled) / rps
+
+    def try_consume_token(self, domain: str = "") -> bool:
+        with self._token_lock:
+            rps, burst = self._bucket_params(domain)
+            if rps <= 0:
+                return True
+            now = time.time()
+            tokens, updated = self._bucket_state(domain, burst)
+            refilled = min(burst, tokens + max(0.0, now - updated) * rps)
+            granted = refilled >= 1.0
+            if granted:
+                refilled -= 1.0
+            if domain:
+                if len(self.domain_buckets) >= MAX_DOMAIN_BUCKETS and domain not in self.domain_buckets:
+                    self._prune_domain_buckets(now)
+                self.domain_buckets[domain] = (refilled, now)
+            else:
+                self.tokens, self.last_token_update = refilled, now
+            return granted
 
     def record_success(self, duration_ms: float, domain: Optional[str] = None):
         self.health_generation += 1
         self.success_count += 1
         self.ema_latency_ms = (0.25 * duration_ms) + (0.75 * self.ema_latency_ms)
         if domain:
+            if len(self.host_health_generations) >= MAX_STICKY_DOMAINS and domain not in self.host_health_generations:
+                now = time.time()
+                drop = [
+                    k for k in self.host_health_generations
+                    if self.host_cooldowns.get(k, 0.0) <= now
+                ][:200]
+                for k in drop:
+                    self.host_health_generations.pop(k, None)
             self.host_health_generations[domain] = self.host_health_generations.get(domain, 0) + 1
             self.consecutive_rate_limits.pop(domain, None)
             self.host_failure_counts.pop(domain, None)
+            self.host_failure_waves.pop(domain, None)
 
     def record_host_rate_limit(
         self,
@@ -263,10 +325,22 @@ class ProxyNode:
         # Rate limits do not penalize ema_latency_ms and do not increment failure_count
         return True
 
-    def record_host_failure(self, domain: str, expected_generation: Optional[int] = None) -> bool:
+    def record_host_failure(
+        self,
+        domain: str,
+        expected_generation: Optional[int] = None,
+        expected_failure_wave: Optional[int] = None,
+    ) -> bool:
         if expected_generation is not None and self.host_health_generations.get(domain, 0) != expected_generation:
             return False
         now = time.time()
+        previous_until = self.host_cooldowns.get(domain, 0.0)
+        current_wave = self.host_failure_waves.get(domain, 0)
+        if expected_failure_wave is not None and previous_until > now and current_wave != expected_failure_wave:
+            # Concurrent in-flight failure from the same wave that already triggered cooldown;
+            # keep the existing cooldown instead of re-escalating the streak.
+            return False
+
         if len(self.host_cooldowns) >= 500:
             active = {k: v for k, v in self.host_cooldowns.items() if v > now}
             if len(active) >= 500:
@@ -283,14 +357,19 @@ class ProxyNode:
             for key, count in self.host_failure_counts.items()
             if self.host_cooldowns.get(key, 0.0) > now
         }
+        self.host_failure_waves = {
+            key: wave
+            for key, wave in self.host_failure_waves.items()
+            if self.host_cooldowns.get(key, 0.0) > now
+        }
 
         # A transient destination failure should not banish a configured node for the full
         # production cooldown on its first event. Consecutive failures back off quickly, while
         # a clean success resets the streak. Existing Retry-After deadlines still win below.
-        previous_until = self.host_cooldowns.get(domain, 0.0)
         streak = self.host_failure_counts.get(domain, 0) if previous_until > now else 0
         streak += 1
         self.host_failure_counts[domain] = streak
+        self.host_failure_waves[domain] = current_wave + 1
         if streak <= len(HOST_FAILURE_BACKOFF_SECONDS):
             cooldown = HOST_FAILURE_BACKOFF_SECONDS[streak - 1]
         else:
@@ -326,6 +405,38 @@ def _extract_root_domain(host: str) -> str:
     if len(parts) >= 3 and parts[-2] in {"co", "com", "net", "org", "edu", "gov"} and len(parts[-1]) == 2:
         return ".".join(parts[-3:])
     return ".".join(parts[-2:])
+
+
+def _parse_rate_limits(raw: str) -> dict[str, tuple[float, float]]:
+    """Parse RATE_LIMITS='domain=rps[:burst],...' into root-domain overrides."""
+    limits: dict[str, tuple[float, float]] = {}
+    for entry in filter(None, (part.strip() for part in raw.split(","))):
+        domain, _, spec = (s.strip() for s in entry.lower().partition("="))
+        rps_text, _, burst_text = spec.partition(":")
+        try:
+            rps, burst = float(rps_text), float(burst_text or 1)
+        except ValueError:
+            rps = burst = math.nan
+        if not re.fullmatch(r"[a-z0-9.-]+", domain) or not (
+            math.isfinite(rps) and rps >= MIN_RATE_LIMIT_RPS and math.isfinite(burst) and burst >= 1
+        ):
+            problem = f"expected domain=rps[:burst] with rps >= {MIN_RATE_LIMIT_RPS:g} and burst >= 1"
+        elif "." not in domain:
+            problem = "a TLD-only rule never matches"
+        elif _extract_root_domain(domain) != domain:
+            problem = f"lookups use the root domain, so this never matches; use {_extract_root_domain(domain)!r}"
+        elif domain in limits:
+            problem = "duplicate rule; keeping the first"
+        else:
+            limits[domain] = (rps, burst)
+            continue
+        logger.warning(f"[SmartProxy] Ignoring RATE_LIMITS entry {entry!r}: {problem}")
+    return limits
+
+
+RATE_LIMITS = _parse_rate_limits(os.environ.get("RATE_LIMITS", ""))
+if RATE_LIMITS or RATE_LIMIT_MAX_WAIT < math.inf:
+    logger.info(f"[SmartProxy] Rate limits: {RATE_LIMITS} max_wait={RATE_LIMIT_MAX_WAIT:g}s")
 
 
 class StickyLatencyPool:
@@ -421,24 +532,61 @@ class StickyLatencyPool:
     def _selection_key(node: ProxyNode):
         return (node.tier, node.ema_latency_ms, node.failure_count)
 
+    @staticmethod
+    def _is_under_inflight_cap(node: ProxyNode) -> bool:
+        return node.tier == PRIMARY_NODE_TIER or node.in_flight < ADAPTER_MAX_INFLIGHT
+
+    def enter_in_flight(self, node: ProxyNode) -> None:
+        with self.lock:
+            node.in_flight += 1
+
+    def leave_in_flight(self, node: ProxyNode) -> None:
+        with self.lock:
+            node.in_flight = max(0, node.in_flight - 1)
+
+    def has_inflight_saturated(
+        self, domain: str, exclude_keys: Optional[Set[str]] = None
+    ) -> bool:
+        with self.lock:
+            now = time.time()
+            exclude = exclude_keys or set()
+            return any(
+                n.key not in exclude
+                and not self._is_under_inflight_cap(n)
+                and (
+                    n.is_available_for(domain, now)
+                    or self._can_try_degraded(n, domain, now)
+                    or self._can_escape_rate_limit(n, domain, now)
+                )
+                for n in self.nodes
+            )
+
+    def _set_sticky_locked(self, domain: str, node: ProxyNode) -> None:
+        if domain not in self.current_nodes and len(self.current_nodes) >= MAX_STICKY_DOMAINS:
+            self.current_nodes.pop(next(iter(self.current_nodes)), None)
+        self.current_nodes[domain] = node
+
     def select_best_for(self, domain: str, check_rate_limit: bool = True) -> Optional[ProxyNode]:
         """Prefers the best available source tier, then latency, and makes it sticky."""
         with self.lock:
             if not self.nodes:
                 return None
             now = time.time()
-            healthy = [n for n in self.nodes if n.is_available_for(domain, now)]
+            healthy = [
+                n for n in self.nodes
+                if n.is_available_for(domain, now) and self._is_under_inflight_cap(n)
+            ]
             if healthy:
                 healthy.sort(key=self._selection_key)
                 if check_rate_limit:
                     # Pick lowest latency node that has token available
                     for candidate in healthy:
-                        if candidate.try_consume_token():
-                            self.current_nodes[domain] = candidate
+                        if candidate.try_consume_token(domain):
+                            self._set_sticky_locked(domain, candidate)
                             return candidate
                     return None
                 best = healthy[0]
-                self.current_nodes[domain] = best
+                self._set_sticky_locked(domain, best)
                 return best
 
             return None
@@ -452,11 +600,13 @@ class StickyLatencyPool:
         with self.lock:
             now = time.time()
             current = self.current_nodes.get(domain)
-            if current and current.is_available_for(domain, now):
+            if current and current.is_available_for(domain, now) and self._is_under_inflight_cap(current):
                 # Check for soft re-ranking against other healthy candidates
                 healthy_alts = [
                     n for n in self.nodes
-                    if n.key != current.key and n.is_available_for(domain, now)
+                    if n.key != current.key
+                    and n.is_available_for(domain, now)
+                    and self._is_under_inflight_cap(n)
                 ]
                 if healthy_alts:
                     healthy_alts.sort(key=self._selection_key)
@@ -467,13 +617,13 @@ class StickyLatencyPool:
                             and current.ema_latency_ms > (alt.ema_latency_ms * 1.5)
                         )
                         if preferred_tier or significantly_faster:
-                            if alt.try_consume_token():
-                                self.current_nodes[domain] = alt
+                            if alt.try_consume_token(domain):
+                                self._set_sticky_locked(domain, alt)
                                 return alt
                         else:
                             break
 
-                if current.try_consume_token():
+                if current.try_consume_token(domain):
                     return current
         return self.select_best_for(domain, check_rate_limit=True)
 
@@ -508,7 +658,10 @@ class StickyLatencyPool:
     ) -> Optional[float]:
         with self.lock:
             now = time.time()
-            untried = [n for n in self.nodes if n.key not in (exclude_keys or set())]
+            untried = [
+                n for n in self.nodes
+                if n.key not in (exclude_keys or set()) and self._is_under_inflight_cap(n)
+            ]
             if rate_limit_escape:
                 if any(n.is_available_for(domain, now) or self._can_try_degraded(n, domain, now) for n in untried):
                     return None
@@ -517,7 +670,7 @@ class StickyLatencyPool:
                 candidates = [n for n in untried if self._can_try_degraded(n, domain, now)]
             else:
                 candidates = [n for n in untried if n.is_available_for(domain, now)]
-            return min((n.seconds_to_token(now) for n in candidates), default=None)
+            return min((n.seconds_to_token(now, domain) for n in candidates), default=None)
 
     def select_degraded_for(
         self, domain: str, exclude_keys: Optional[Set[str]] = None
@@ -527,7 +680,9 @@ class StickyLatencyPool:
             now = time.time()
             candidates = [
                 n for n in self.nodes
-                if n.key not in (exclude_keys or set()) and self._can_try_degraded(n, domain, now)
+                if n.key not in (exclude_keys or set())
+                and self._is_under_inflight_cap(n)
+                and self._can_try_degraded(n, domain, now)
             ]
             candidates.sort(key=lambda n: (
                 n.global_cooldown_until > now,
@@ -537,7 +692,7 @@ class StickyLatencyPool:
                 n.failure_count,
             ))
             for candidate in candidates:
-                if candidate.try_consume_token():
+                if candidate.try_consume_token(domain):
                     return candidate
             return None
 
@@ -547,7 +702,10 @@ class StickyLatencyPool:
         """Final resort after all healthy and non-rate-limited cooled nodes are exhausted."""
         with self.lock:
             now = time.time()
-            untried = [n for n in self.nodes if n.key not in (exclude_keys or set())]
+            untried = [
+                n for n in self.nodes
+                if n.key not in (exclude_keys or set()) and self._is_under_inflight_cap(n)
+            ]
             if any(n.is_available_for(domain, now) or self._can_try_degraded(n, domain, now) for n in untried):
                 return None
             candidates = [n for n in untried if self._can_escape_rate_limit(n, domain, now)]
@@ -556,7 +714,7 @@ class StickyLatencyPool:
                 n.rate_limit_until[domain], n.ema_latency_ms, n.failure_count,
             ))
             for candidate in candidates:
-                if candidate.try_consume_token():
+                if candidate.try_consume_token(domain):
                     return candidate
             return None
 
@@ -571,13 +729,15 @@ class StickyLatencyPool:
             now = time.time()
             healthy = [
                 n for n in self.nodes
-                if n.key not in exclude and n.is_available_for(domain, now)
+                if n.key not in exclude
+                and n.is_available_for(domain, now)
+                and self._is_under_inflight_cap(n)
             ]
             if healthy:
                 healthy.sort(key=self._selection_key)
                 if check_rate_limit:
                     for candidate in healthy:
-                        if candidate.try_consume_token():
+                        if candidate.try_consume_token(domain):
                             return candidate
                     return None
                 return healthy[0]
@@ -585,13 +745,17 @@ class StickyLatencyPool:
 
     def set_current_node(self, domain: str, node: ProxyNode):
         with self.lock:
-            self.current_nodes[domain] = node
+            self._set_sticky_locked(domain, node)
 
     def mark_host_failed(
-        self, node: ProxyNode, domain: str, expected_generation: Optional[int] = None
+        self,
+        node: ProxyNode,
+        domain: str,
+        expected_generation: Optional[int] = None,
+        expected_failure_wave: Optional[int] = None,
     ) -> bool:
         with self.lock:
-            if not node.record_host_failure(domain, expected_generation):
+            if not node.record_host_failure(domain, expected_generation, expected_failure_wave):
                 return False
             if self.current_nodes.get(domain) and self.current_nodes[domain].key == node.key:
                 self.current_nodes.pop(domain, None)
@@ -972,8 +1136,66 @@ def _read_with_deadline(
 
 
 # Dedicated persistent executor for async worker offloading
-_WORKER_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=32, thread_name_prefix="smartproxy-worker")
+_WORKER_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=WORKER_MAX_THREADS, thread_name_prefix="smartproxy-worker"
+)
 _active_addon: Optional["SmartProxyAddon"] = None
+_attempt_control_local = threading.local()
+
+
+class _AttemptControl:
+    """Per-attempt cancellation and progress state shared between the event loop and worker thread."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.started = threading.Event()
+        self.proxy_connected = threading.Event()
+        self.entered_real_fetch = False
+        self._lock = threading.Lock()
+        self._socks: set[socket.socket] = set()
+
+    def add_socket(self, sock: socket.socket) -> bool:
+        with self._lock:
+            if self.cancelled.is_set():
+                with contextlib.suppress(Exception):
+                    sock.close()
+                return False
+            self._socks.add(sock)
+            return True
+
+    def remove_socket(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._socks.discard(sock)
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+        with self._lock:
+            socks = list(self._socks)
+            self._socks.clear()
+        for s in socks:
+            with contextlib.suppress(Exception):
+                s.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(Exception):
+                s.close()
+
+
+def _run_attempt_sync(
+    flow: mitm_http.HTTPFlow,
+    node: ProxyNode,
+    timeout: float,
+    control: _AttemptControl,
+) -> Optional[mitm_http.Response]:
+    if control.cancelled.is_set():
+        raise UpstreamFetchError(
+            UpstreamFailureKind.CALLER_CANCELLED,
+            TimeoutError("Attempt cancelled before worker started"),
+        )
+    control.started.set()
+    _attempt_control_local.current = control
+    try:
+        return _fetch_upstream_sync(flow, node, timeout)
+    finally:
+        _attempt_control_local.current = None
 
 
 class UpstreamFailureKind(enum.Enum):
@@ -1024,6 +1246,14 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
     resp = None
     proxy_connected = False
     registered_socks: list[socket.socket] = []
+    attempt_control: Optional[_AttemptControl] = getattr(_attempt_control_local, "current", None)
+    if attempt_control is not None:
+        if attempt_control.cancelled.is_set():
+            raise UpstreamFetchError(
+                UpstreamFailureKind.CALLER_CANCELLED,
+                TimeoutError("Attempt cancelled before fetch"),
+            )
+        attempt_control.entered_real_fetch = True
     client_conn = getattr(flow, "client_conn", None)
     client_id = getattr(client_conn, "id", None) if client_conn else None
 
@@ -1093,17 +1323,25 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
                 finally:
                     response.close()
 
-        conn = ClosingTunnelHTTPConnection(node.host, node.port, timeout=check_deadline())
+        def register_sock(sock: socket.socket) -> None:
+            if attempt_control is not None and not attempt_control.add_socket(sock):
+                raise ConnectionAbortedError("Attempt timed out or cancelled")
+            if client_id and _active_addon and not _active_addon.register_active_socket(client_id, sock):
+                raise ConnectionAbortedError("Caller disconnected")
+            registered_socks.append(sock)
+
+        connect_timeout = min(UPSTREAM_CONNECT_TIMEOUT, check_deadline())
+        conn = ClosingTunnelHTTPConnection(node.host, node.port, timeout=connect_timeout)
         create_connection = conn._create_connection
 
         def tracked_create_connection(*args, **kwargs):
             nonlocal proxy_connected
             sock = create_connection(*args, **kwargs)
             proxy_connected = True
-            if client_id and _active_addon:
-                if not _active_addon.register_active_socket(client_id, sock):
-                    raise ConnectionAbortedError("Caller disconnected")
-                registered_socks.append(sock)
+            if attempt_control is not None:
+                attempt_control.proxy_connected.set()
+            register_sock(sock)
+            sock.settimeout(check_deadline())
             return sock
 
         conn._create_connection = tracked_create_connection
@@ -1119,10 +1357,8 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
             context.verify_mode = ssl.CERT_NONE
             conn.sock.settimeout(check_deadline())
             conn.sock = context.wrap_socket(conn.sock, server_hostname=target_host)
-            if client_id and _active_addon and conn.sock:
-                if not _active_addon.register_active_socket(client_id, conn.sock):
-                    raise ConnectionAbortedError("Caller disconnected")
-                registered_socks.append(conn.sock)
+            if conn.sock:
+                register_sock(conn.sock)
         else:
             conn.connect()
 
@@ -1193,7 +1429,8 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
     except UpstreamFetchError:
         raise
     except Exception as e:
-        cancelled = bool(client_id and _active_addon and _active_addon.is_client_cancelled(client_id))
+        attempt_cancelled = bool(attempt_control and attempt_control.cancelled.is_set())
+        cancelled = attempt_cancelled or bool(client_id and _active_addon and _active_addon.is_client_cancelled(client_id))
         tunnel_auth_failure = proxy_connected and str(e).startswith("Tunnel connection failed: 407 ")
         kind = (
             UpstreamFailureKind.CALLER_CANCELLED
@@ -1202,12 +1439,15 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
             if not proxy_connected or tunnel_auth_failure
             else UpstreamFailureKind.DESTINATION
         )
-        logger.warning(
-            f"[SmartProxy] Replay upstream {kind.value} failure via {node.key}: {type(e).__name__}: {e}"
-        )
+        if not attempt_cancelled:
+            logger.warning(
+                f"[SmartProxy] Replay upstream {kind.value} failure via {node.key}: {type(e).__name__}: {e}"
+            )
         raise UpstreamFetchError(kind, e) from e
     finally:
         for s in registered_socks:
+            if attempt_control is not None:
+                attempt_control.remove_socket(s)
             if client_id and _active_addon:
                 _active_addon.unregister_active_socket(client_id, s)
         if resp is not None:
@@ -1449,6 +1689,8 @@ class SmartProxyAddon:
 
         attempt = 0
         tried_keys: Set[str] = set()
+        rate_waited = 0.0
+        rate_wait_logged = 0.0
 
         while attempt < MAX_ATTEMPTS_PER_REQUEST:
             now = time.monotonic()
@@ -1459,7 +1701,10 @@ class SmartProxyAddon:
                 )
                 break
 
-            if client_conn and not getattr(client_conn, "connected", True):
+            if client_conn and (
+                not getattr(client_conn, "connected", True)
+                or (client_id and self.is_client_cancelled(client_id))
+            ):
                 logger.info(f"[SmartProxy] Client disconnected on {domain}, aborting attempt loop.")
                 break
 
@@ -1492,10 +1737,32 @@ class SmartProxyAddon:
                                 domain, exclude_keys=tried_keys, rate_limit_escape=True
                             )
                 if not node and token_wait is not None:
-                    wait = min(max(token_wait, 0.001), 1.0, remaining_budget - 1.0)
+                    if rate_waited + token_wait > RATE_LIMIT_MAX_WAIT:
+                        retry_after = max(1, math.ceil(token_wait))
+                        logger.warning(
+                            f"[SmartProxy] Rate-limit reject domain={domain} waited={rate_waited:.2f}s "
+                            f"next_token={token_wait:.2f}s retry_after={retry_after}s"
+                        )
+                        flow.response = mitm_http.Response.make(
+                            503,
+                            b"503 Service Unavailable - Smart Proxy: rate limit reached on all nodes\n",
+                            {"Content-Type": "text/plain", "Retry-After": str(retry_after), "Connection": "close"},
+                        )
+                        return
+                    wait = min(max(token_wait, 0.005), 0.25, remaining_budget - 1.0)
+                    if wait > 0:
+                        slept_from = time.monotonic()
+                        await asyncio.sleep(wait)
+                        rate_waited += time.monotonic() - slept_from
+                        continue
+                if not node and pool.has_inflight_saturated(domain, exclude_keys=tried_keys):
+                    wait = min(0.05, remaining_budget - 1.0)
                     if wait > 0:
                         await asyncio.sleep(wait)
                         continue
+            if node and rate_waited > rate_wait_logged and domain in RATE_LIMITS:
+                logger.info(f"[SmartProxy] Rate-limit wait domain={domain} node={node.key} waited={rate_waited:.2f}s")
+                rate_wait_logged = rate_waited
             if not node:
                 logger.warning(
                     f"[SmartProxy] All available proxy nodes exhausted for {domain} on attempt {attempt + 1}."
@@ -1506,6 +1773,7 @@ class SmartProxyAddon:
             tried_keys.add(node.key)
             attempt_generation = node.health_generation
             attempt_host_generation = node.host_health_generations.get(domain, 0)
+            attempt_host_failure_wave = node.host_failure_waves.get(domain, 0)
 
             if attempt == 1:
                 attempt_timeout = min(INITIAL_REQUEST_TIMEOUT, remaining_budget)
@@ -1520,19 +1788,32 @@ class SmartProxyAddon:
             loop = asyncio.get_running_loop()
             attempt_started = time.monotonic()
             failure_kind = UpstreamFailureKind.PROXY_CONNECT
+            executor_queue_timeout = False
+            attempt_control = _AttemptControl()
+            pool.enter_in_flight(node)
             try:
                 resp = await asyncio.wait_for(
-                    loop.run_in_executor(_WORKER_EXECUTOR, _fetch_upstream_sync, flow, node, attempt_timeout),
+                    loop.run_in_executor(
+                        _WORKER_EXECUTOR, _run_attempt_sync, flow, node, attempt_timeout, attempt_control
+                    ),
                     timeout=attempt_timeout,
                 )
             except asyncio.TimeoutError:
+                attempt_control.cancel()
                 logger.warning(f"[SmartProxy] Attempt {attempt} on {node.key} hit asyncio timeout ({attempt_timeout:.1f}s)")
-                failure_kind = (
-                    UpstreamFailureKind.CALLER_CANCELLED
-                    if client_id and self.is_client_cancelled(client_id)
-                    else UpstreamFailureKind.DESTINATION
-                )
+                if client_id and self.is_client_cancelled(client_id):
+                    failure_kind = UpstreamFailureKind.CALLER_CANCELLED
+                elif not attempt_control.started.is_set():
+                    executor_queue_timeout = True
+                    failure_kind = UpstreamFailureKind.DESTINATION
+                elif attempt_control.entered_real_fetch and not attempt_control.proxy_connected.is_set():
+                    failure_kind = UpstreamFailureKind.PROXY_CONNECT
+                else:
+                    failure_kind = UpstreamFailureKind.DESTINATION
                 resp = None
+            except asyncio.CancelledError:
+                attempt_control.cancel()
+                raise
             except UpstreamFetchError as e:
                 failure_kind = e.kind
                 resp = None
@@ -1540,6 +1821,8 @@ class SmartProxyAddon:
                 logger.warning(f"[SmartProxy] Attempt {attempt} on {node.key} failed: {e}")
                 failure_kind = UpstreamFailureKind.PROXY_CONNECT
                 resp = None
+            finally:
+                pool.leave_in_flight(node)
 
             if resp is not None:
                 resp_status = resp.status_code
@@ -1579,12 +1862,21 @@ class SmartProxyAddon:
                 if failure_kind == UpstreamFailureKind.CALLER_CANCELLED:
                     logger.info(f"[SmartProxy] Attempt {attempt} on {node.key} cancelled by caller.")
                     break
-                if failure_kind == UpstreamFailureKind.DESTINATION:
+                if executor_queue_timeout:
+                    logger.warning(
+                        f"[SmartProxy] Attempt {attempt} on {node.key} timed out waiting for a worker thread; skipping node quarantine."
+                    )
+                elif failure_kind == UpstreamFailureKind.DESTINATION:
                     logger.warning(
                         f"[SmartProxy] Attempt {attempt} on {node.key} failed after proxy connection. Quarantining for {domain}..."
                     )
-                    if not pool.mark_host_failed(node, domain, expected_generation=attempt_host_generation):
-                        logger.info(f"[SmartProxy] Ignored stale destination failure on {node.key} after a newer success.")
+                    if not pool.mark_host_failed(
+                        node,
+                        domain,
+                        expected_generation=attempt_host_generation,
+                        expected_failure_wave=attempt_host_failure_wave,
+                    ):
+                        logger.info(f"[SmartProxy] Ignored stale destination failure on {node.key} after a newer success or same-wave quarantine.")
                 else:
                     logger.warning(
                         f"[SmartProxy] Attempt {attempt} could not connect to {node.key}. Quarantining globally..."

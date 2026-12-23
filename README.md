@@ -87,3 +87,8 @@ python3 test_smart_proxy_stress_fuzz.py
 | `MAX_RETRIES` | `3` | Maximum in-flight replay attempts per request |
 | `REPLAY_TIMEOUT` | `20.0` | Upstream socket timeout for in-flight replay (seconds) |
 | `UPSTREAM_CONNECT_TIMEOUT`| `10.0` | Upstream TCP/CONNECT handshake timeout (seconds) |
+| `RATE_LIMIT_RPS` | `0` | Per-node, per-root-domain token bucket refill rate (burst 5). `0` means unlimited. |
+| `RATE_LIMITS` | `""` | Per-root-domain overrides: `domain=rps[:burst],...` (burst defaults to 1), e.g. `example.test=1.5:1`. Subdomain, TLD-only, duplicate, and malformed entries (or `rps < 0.01`) are logged at startup and ignored. |
+| `RATE_LIMIT_MAX_WAIT` | unset | Longest a request may wait for rate-limit tokens (seconds) before answering `503` with `Retry-After`. Unset: wait until `GLOBAL_REQUEST_TIMEOUT`. |
+| `WORKER_MAX_THREADS` | `128` | Size of the upstream worker thread pool (minimum 32). |
+| `ADAPTER_MAX_INFLIGHT` | `4` | Maximum simultaneous in-flight attempts per adapter-tier (overflow) node. |
