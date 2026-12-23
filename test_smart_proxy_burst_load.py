@@ -39,7 +39,7 @@ def _find_mitmdump_cmd() -> list[str] | None:
             timeout=20,
         )
         if probe.returncode == 0:
-            return [uvx, "--from", "mitmproxy", "mitmdump"]
+            return [uvx, "--offline", "--from", "mitmproxy", "mitmdump"]
     return None
 
 
@@ -983,38 +983,40 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
             "--set", "websocket=false",
             "--set", "flow_detail=0",
         ]
-        with open(log_path, "w") as log_file:
-            proc = subprocess.Popen(cmd, env=env, stdout=log_file, stderr=subprocess.STDOUT)
-            try:
-                _wait_port(proxy_port, timeout=45.0)
-                client_ssl_ctx = None
-                if use_https:
-                    ca_path = os.path.join(confdir, "mitmproxy-ca-cert.pem")
-                    deadline = time.monotonic() + 10.0
-                    while not os.path.exists(ca_path) and time.monotonic() < deadline:
-                        time.sleep(0.05)
-                    client_ssl_ctx = ssl.create_default_context(cafile=ca_path)
-                    # Warm up MITM leaf certs for each domain before timing the burst.
-                    async def _warmup():
-                        for idx, dom in enumerate(domain_rates):
-                            await _send_proxy_https(proxy_port, dom, -(idx + 1), client_ssl_ctx)
-                    asyncio.run(_warmup())
-                results = asyncio.run(
-                    _drive_load(proxy_port, domain_rates, duration_s, client_ssl_ctx=client_ssl_ctx)
-                )
-            finally:
-                proc.terminate()
+        try:
+            with open(log_path, "w") as log_file:
+                proc = subprocess.Popen(cmd, env=env, stdout=log_file, stderr=subprocess.STDOUT)
                 try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                for p in proxies:
-                    p.stop()
-                origin.stop()
+                    _wait_port(proxy_port, timeout=45.0)
+                    client_ssl_ctx = None
+                    if use_https:
+                        ca_path = os.path.join(confdir, "mitmproxy-ca-cert.pem")
+                        deadline = time.monotonic() + 10.0
+                        while not os.path.exists(ca_path) and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        client_ssl_ctx = ssl.create_default_context(cafile=ca_path)
+                        # Warm up MITM leaf certs for each domain before timing the burst.
+                        async def _warmup():
+                            for idx, dom in enumerate(domain_rates):
+                                await _send_proxy_https(proxy_port, dom, -(idx + 1), client_ssl_ctx)
+                        asyncio.run(_warmup())
+                    results = asyncio.run(
+                        _drive_load(proxy_port, domain_rates, duration_s, client_ssl_ctx=client_ssl_ctx)
+                    )
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    for p in proxies:
+                        p.stop()
+                    origin.stop()
 
-        with open(log_path) as f:
-            logs = f.read()
-        shutil.rmtree(confdir, ignore_errors=True)
+            with open(log_path) as f:
+                logs = f.read()
+        finally:
+            shutil.rmtree(confdir, ignore_errors=True)
         return results, origin, logs
 
     def test_https_multi_domain_burst_zero_504s_and_low_latency(self):
@@ -1030,6 +1032,8 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
             use_https=True,
         )
         statuses = Counter(r[0] for r in results)
+        all_lats = sorted(r[2] for r in results)
+        med = statistics.median(all_lats)
         by_dom = defaultdict(list)
         for st, dom, lat, _ in results:
             by_dom[dom].append((st, lat))
@@ -1037,6 +1041,7 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
         self.assertEqual(statuses[200], len(results), f"Not all HTTPS 200: {statuses}")
         self.assertEqual(logs.count("exceeded global budget"), 0)
         self.assertEqual(logs.count("hit asyncio timeout"), 0)
+        self.assertLess(med, 1.25, f"HTTPS median latency too high: {med:.3f}s")
         self.assertEqual(sum(origin.counts.values()), len(results) + len(domain_rates))
         alpha_lats = sorted(lat for _, lat in by_dom["alpha.test"])
         alpha_p95 = alpha_lats[int(0.95 * len(alpha_lats))]
@@ -1061,6 +1066,8 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
             duration_s=22.0,
         )
         statuses = Counter(r[0] for r in results)
+        all_lats = sorted(r[2] for r in results)
+        p95 = all_lats[int(0.95 * len(all_lats))]
         by_dom = defaultdict(list)
         for st, dom, lat, _ in results:
             by_dom[dom].append((st, lat))
@@ -1068,6 +1075,7 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
         self.assertEqual(statuses[200], len(results), f"Not all 200: {statuses}")
         self.assertEqual(logs.count("exceeded global budget"), 0)
         self.assertEqual(logs.count("hit asyncio timeout"), 0)
+        self.assertLess(p95, 1.4, f"p95 latency too high: {p95:.3f}s")
         self.assertEqual(sum(origin.counts.values()), len(results))
         alpha_lats = sorted(lat for _, lat in by_dom["alpha.test"])
         alpha_p95 = alpha_lats[int(0.95 * len(alpha_lats))]
@@ -1105,16 +1113,19 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
             if st == 503:
                 self.assertIn("retry-after", hdrs)
                 self.assertGreaterEqual(int(hdrs["retry-after"]), 1)
+                self.assertLess(lat, 3.0, f"flood 503 latency too high: {lat:.3f}s")
                 flood_503_lats.append(lat)
         self.assertEqual(logs.count("exceeded global budget"), 0)
         self.assertEqual(logs.count("hit asyncio timeout"), 0)
 
-        # Quiet domains must remain 100% 200 OK and complete strictly faster than flooded 503 shedding.
+        # Quiet domains must remain 100% 200 OK, stay under the latency ceiling,
+        # and complete strictly faster than flooded 503 shedding.
         flood_503_med = statistics.median(flood_503_lats)
         for quiet in ("quiet1.test", "quiet2.test"):
             codes = Counter(r[0] for r in by_dom[quiet])
             self.assertEqual(codes[200], len(by_dom[quiet]), f"{quiet} codes: {codes}")
             quiet_med = statistics.median(r[1] for r in by_dom[quiet])
+            self.assertLess(quiet_med, 1.0, f"{quiet} median latency too high: {quiet_med:.3f}s")
             self.assertLess(
                 quiet_med,
                 flood_503_med,

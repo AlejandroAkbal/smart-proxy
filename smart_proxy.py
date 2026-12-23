@@ -1842,16 +1842,43 @@ class SmartProxyAddon:
         tried_keys: Set[str] = set()
         rate_waited = 0.0
         rate_wait_logged = 0.0
-        cert_failed_attempts: list[tuple[ProxyNode, int]] = []
+        cert_failed_attempts: list[tuple[ProxyNode, int, int, int]] = []
         last_cert_error: Optional[BaseException] = None
         tls_verified_any = False
 
-        def quarantine_cert_failed_exits() -> None:
-            for bad_node, bad_gen in cert_failed_attempts:
+        def quarantine_cert_failed_node(
+            bad_node: ProxyNode,
+            bad_gen: int,
+            bad_host_gen: int,
+            bad_host_wave: int,
+        ) -> None:
+            if bad_node.tier == PRIMARY_NODE_TIER:
                 logger.warning(
-                    f"[SmartProxy] Quarantining {bad_node.key} globally after TLS certificate verification failed while another exit verified {domain}."
+                    f"[SmartProxy] Quarantining primary exit {bad_node.key} for {domain} only "
+                    f"after TLS certificate verification failed while another exit verified {domain}."
                 )
-                pool.mark_global_failed(bad_node, expected_generation=bad_gen)
+                if not pool.mark_host_failed(
+                    bad_node,
+                    domain,
+                    expected_generation=bad_host_gen,
+                    expected_failure_wave=bad_host_wave,
+                ):
+                    logger.info(
+                        f"[SmartProxy] Ignored stale TLS certificate failure on {bad_node.key} for {domain}."
+                    )
+            else:
+                logger.warning(
+                    f"[SmartProxy] Quarantining overflow exit {bad_node.key} globally "
+                    f"after TLS certificate verification failed while another exit verified {domain}."
+                )
+                if not pool.mark_global_failed(bad_node, expected_generation=bad_gen):
+                    logger.info(
+                        f"[SmartProxy] Ignored stale TLS certificate failure on {bad_node.key}."
+                    )
+
+        def quarantine_cert_failed_exits() -> None:
+            for bad_node, bad_gen, bad_host_gen, bad_host_wave in cert_failed_attempts:
+                quarantine_cert_failed_node(bad_node, bad_gen, bad_host_gen, bad_host_wave)
             cert_failed_attempts.clear()
 
         while attempt < MAX_ATTEMPTS_PER_REQUEST:
@@ -2125,15 +2152,19 @@ class SmartProxyAddon:
                 if failure_kind == UpstreamFailureKind.TLS_CERT_ERROR:
                     last_cert_error = cert_error
                     if tls_verified_any:
-                        logger.warning(
-                            f"[SmartProxy] Attempt {attempt} on {node.key} failed TLS certificate verification after another exit verified {domain}. Quarantining globally..."
+                        quarantine_cert_failed_node(
+                            node,
+                            attempt_generation,
+                            attempt_host_generation,
+                            attempt_host_failure_wave,
                         )
-                        pool.mark_global_failed(node, expected_generation=attempt_generation)
                     else:
                         logger.warning(
                             f"[SmartProxy] Attempt {attempt} on {node.key} failed TLS certificate verification for {domain}; trying another exit."
                         )
-                        cert_failed_attempts.append((node, attempt_generation))
+                        cert_failed_attempts.append(
+                            (node, attempt_generation, attempt_host_generation, attempt_host_failure_wave)
+                        )
                     # TLS verification failed before any HTTP request bytes were sent, so switching exits is safe for any method.
                     continue
                 if executor_queue_timeout:
@@ -2171,7 +2202,12 @@ class SmartProxyAddon:
                     )
                     break
 
-        if flow.response is None and cert_failed_attempts and not tls_verified_any:
+        if (
+            flow.response is None
+            and attempt > 0
+            and len(cert_failed_attempts) == attempt
+            and not tls_verified_any
+        ):
             logger.warning(
                 f"[SmartProxy] Upstream TLS certificate verification failed on every attempted exit for {domain}; "
                 "returning 502 without quarantining exits."

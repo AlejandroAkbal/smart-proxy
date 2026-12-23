@@ -30,7 +30,7 @@ def _find_mitmdump_cmd() -> list[str] | None:
             timeout=20,
         )
         if probe.returncode == 0:
-            return [uvx, "--from", "mitmproxy", "mitmdump"]
+            return [uvx, "--offline", "--from", "mitmproxy", "mitmdump"]
     return None
 
 
@@ -194,6 +194,9 @@ class _FakeConnectTLSExit:
                 break
             threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
 
+    def _select_ssl_context(self) -> ssl.SSLContext:
+        return self.ssl_context
+
     def _handle_client(self, client: socket.socket) -> None:
         try:
             client.settimeout(5.0)
@@ -205,7 +208,7 @@ class _FakeConnectTLSExit:
                 req += chunk
             self.connects += 1
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            with self.ssl_context.wrap_socket(client, server_side=True) as tls_sock:
+            with self._select_ssl_context().wrap_socket(client, server_side=True) as tls_sock:
                 tls_sock.settimeout(5.0)
                 http_req = b""
                 while b"\r\n\r\n" not in http_req:
@@ -370,9 +373,21 @@ class TestUpstreamTLSVerification(unittest.TestCase):
         ca_cert = self.certs["ca"][0]
         addon = smart_proxy.SmartProxyAddon()
 
-        # Normal request path: attempt 1 hits untrusted rogue exit -> fails over to honest exit.
-        rogue_node = smart_proxy.ProxyNode("http", "127.0.0.1", rogue_untrusted.port, ema_latency_ms=10.0)
-        honest_node = smart_proxy.ProxyNode("http", "127.0.0.1", honest.port, ema_latency_ms=50.0)
+        # Normal request path: attempt 1 hits untrusted overflow rogue exit -> fails over to honest exit.
+        rogue_node = smart_proxy.ProxyNode(
+            "http",
+            "127.0.0.1",
+            rogue_untrusted.port,
+            ema_latency_ms=10.0,
+            tier=smart_proxy.ADAPTER_NODE_TIER,
+        )
+        honest_node = smart_proxy.ProxyNode(
+            "http",
+            "127.0.0.1",
+            honest.port,
+            ema_latency_ms=50.0,
+            tier=smart_proxy.ADAPTER_NODE_TIER,
+        )
         self.pool.update_nodes([rogue_node, honest_node])
 
         flow = _make_flow("https://good.test/secret", client_id="normal-path")
@@ -384,15 +399,34 @@ class TestUpstreamTLSVerification(unittest.TestCase):
         self.assertEqual(rogue_untrusted.http_requests, 0, "HTTP request must not be sent over unverified TLS")
         self.assertEqual(rogue_node.failure_count, 1)
         self.assertGreater(rogue_node.global_cooldown_until, time.time())
+        self.assertFalse(rogue_node.is_available_for("unrelated.test", time.time()))
         self.assertEqual(honest_node.failure_count, 0)
         self.assertEqual(self.pool.current_nodes.get("good.test"), honest_node)
 
-        # Retry path: attempt 1 returns 503 -> retry hits wrong-host rogue exit -> attempt 3 hits honest exit.
+        # Retry path: attempt 1 returns 503 -> retry hits wrong-host overflow rogue exit -> attempt 3 hits honest exit.
         self.pool.nodes = []
         self.pool.current_nodes.clear()
-        flaky_node = smart_proxy.ProxyNode("http", "127.0.0.1", flaky_honest.port, ema_latency_ms=5.0)
-        wrong_host_node = smart_proxy.ProxyNode("http", "127.0.0.1", rogue_wrong_host.port, ema_latency_ms=10.0)
-        honest_node_2 = smart_proxy.ProxyNode("http", "127.0.0.1", honest.port, ema_latency_ms=50.0)
+        flaky_node = smart_proxy.ProxyNode(
+            "http",
+            "127.0.0.1",
+            flaky_honest.port,
+            ema_latency_ms=5.0,
+            tier=smart_proxy.PRIMARY_NODE_TIER,
+        )
+        wrong_host_node = smart_proxy.ProxyNode(
+            "http",
+            "127.0.0.1",
+            rogue_wrong_host.port,
+            ema_latency_ms=10.0,
+            tier=smart_proxy.ADAPTER_NODE_TIER,
+        )
+        honest_node_2 = smart_proxy.ProxyNode(
+            "http",
+            "127.0.0.1",
+            honest.port,
+            ema_latency_ms=50.0,
+            tier=smart_proxy.ADAPTER_NODE_TIER,
+        )
         self.pool.update_nodes([flaky_node, wrong_host_node, honest_node_2])
 
         retry_flow = _make_flow("https://good.test/retry-secret", client_id="retry-path")
@@ -404,6 +438,165 @@ class TestUpstreamTLSVerification(unittest.TestCase):
         self.assertEqual(rogue_wrong_host.http_requests, 0)
         self.assertEqual(wrong_host_node.failure_count, 1)
         self.assertGreater(wrong_host_node.global_cooldown_until, time.time())
+        self.assertFalse(wrong_host_node.is_available_for("unrelated.test", time.time()))
+
+    def test_primary_cert_failure_is_site_only_while_overflow_cert_failure_is_global(self):
+        """Primary-tier cert failures must only cool the affected site; overflow-tier cert failures stay global."""
+        ok_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nREAL-ORIGIN"
+        flaky_resp = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: close\r\n\r\nRETRY"
+        good_ctx = _make_server_ssl_context(self.certs["good"])
+        bad_ctx = _make_server_ssl_context(self.certs["untrusted"])
+
+        shared_state = {"n": 0, "lock": threading.Lock()}
+
+        class _AlternatingCertExit(_FakeConnectTLSExit):
+            def _select_ssl_context(self) -> ssl.SSLContext:
+                with shared_state["lock"]:
+                    use_bad = (shared_state["n"] % 2) == 0
+                    shared_state["n"] += 1
+                return bad_ctx if use_bad else good_ctx
+
+        primary_exits = [_AlternatingCertExit(good_ctx, ok_resp) for _ in range(6)]
+        overflow_exit = _FakeConnectTLSExit(good_ctx, ok_resp)
+        for srv in (*primary_exits, overflow_exit):
+            self.addCleanup(srv.close)
+
+        primaries = [
+            smart_proxy.ProxyNode(
+                "http",
+                "127.0.0.1",
+                srv.port,
+                tier=smart_proxy.PRIMARY_NODE_TIER,
+                ema_latency_ms=10.0 + idx,
+            )
+            for idx, srv in enumerate(primary_exits)
+        ]
+        overflow = smart_proxy.ProxyNode(
+            "http",
+            "127.0.0.1",
+            overflow_exit.port,
+            tier=smart_proxy.ADAPTER_NODE_TIER,
+            ema_latency_ms=200.0,
+        )
+        self.pool.update_nodes([*primaries, overflow])
+
+        addon = smart_proxy.SmartProxyAddon()
+        ca_cert = self.certs["ca"][0]
+        with patch.dict(os.environ, {"SSL_CERT_FILE": ca_cert}):
+            for idx in range(6):
+                flow = _make_flow("https://good.test/inconsistent", client_id=f"inconsistent-{idx}")
+                asyncio.run(addon.request(flow))
+                self.assertEqual(flow.response.status_code, 200)
+                self.assertEqual(flow.response.content, b"REAL-ORIGIN")
+
+        now = time.time()
+        for node in primaries:
+            self.assertEqual(node.global_cooldown_until, 0.0, "primary exit must not receive global ban")
+            self.assertEqual(node.failure_count, 0)
+            self.assertGreater(
+                node.host_cooldowns.get("good.test", 0.0),
+                now,
+                "primary exit that failed cert must be cooled for good.test",
+            )
+            self.assertTrue(
+                node.is_available_for("unrelated.test", now),
+                "primary exit must remain available for unrelated sites",
+            )
+
+        picked_unrelated = self.pool.get_current_or_best("unrelated.test")
+        self.assertIsNotNone(picked_unrelated)
+        self.assertEqual(
+            picked_unrelated.tier,
+            smart_proxy.PRIMARY_NODE_TIER,
+            "unrelated site must stay on primary tier instead of moving to overflow",
+        )
+
+        # Verify immediate quarantine path (after another exit already verified TLS via 503):
+        # primary cert failure stays site-only, overflow cert failure is global.
+        verified_503_srv = _FakeConnectTLSExit(good_ctx, flaky_resp)
+        bad_primary_srv = _FakeConnectTLSExit(bad_ctx, ok_resp)
+        bad_overflow_srv = _FakeConnectTLSExit(bad_ctx, ok_resp)
+        honest_overflow_srv = _FakeConnectTLSExit(good_ctx, ok_resp)
+        for srv in (verified_503_srv, bad_primary_srv, bad_overflow_srv, honest_overflow_srv):
+            self.addCleanup(srv.close)
+
+        self.pool.nodes = []
+        self.pool.current_nodes.clear()
+        n_verified = smart_proxy.ProxyNode(
+            "http", "127.0.0.1", verified_503_srv.port, tier=smart_proxy.PRIMARY_NODE_TIER, ema_latency_ms=5.0
+        )
+        n_bad_primary = smart_proxy.ProxyNode(
+            "http", "127.0.0.1", bad_primary_srv.port, tier=smart_proxy.PRIMARY_NODE_TIER, ema_latency_ms=10.0
+        )
+        n_bad_overflow = smart_proxy.ProxyNode(
+            "http", "127.0.0.1", bad_overflow_srv.port, tier=smart_proxy.ADAPTER_NODE_TIER, ema_latency_ms=15.0
+        )
+        n_honest_overflow = smart_proxy.ProxyNode(
+            "http", "127.0.0.1", honest_overflow_srv.port, tier=smart_proxy.ADAPTER_NODE_TIER, ema_latency_ms=50.0
+        )
+        self.pool.update_nodes([n_verified, n_bad_primary, n_bad_overflow, n_honest_overflow])
+
+        flow_split = _make_flow("https://good.test/split-check", client_id="split-check")
+        with patch.dict(os.environ, {"SSL_CERT_FILE": ca_cert}):
+            asyncio.run(addon.request(flow_split))
+
+        now2 = time.time()
+        self.assertEqual(flow_split.response.status_code, 200)
+        self.assertEqual(bad_primary_srv.http_requests, 0)
+        self.assertEqual(bad_overflow_srv.http_requests, 0)
+        # Primary bad exit: site-only cooldown, healthy for unrelated sites.
+        self.assertEqual(n_bad_primary.global_cooldown_until, 0.0)
+        self.assertGreater(n_bad_primary.host_cooldowns.get("good.test", 0.0), now2)
+        self.assertTrue(n_bad_primary.is_available_for("unrelated.test", now2))
+        # Overflow bad exit: global ban, blocked for unrelated sites too.
+        self.assertGreater(n_bad_overflow.global_cooldown_until, now2)
+        self.assertEqual(n_bad_overflow.failure_count, 1)
+        self.assertFalse(n_bad_overflow.is_available_for("unrelated.test", now2))
+
+    def test_mixed_cert_and_connect_failures_use_normal_504_error_path(self):
+        """Mixed failures (cert error + connect failure) must return normal 504 without false 'every exit' log."""
+        bad_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nBAD-SITE"
+        bad_cert_exit = _FakeConnectTLSExit(_make_server_ssl_context(self.certs["untrusted"]), bad_resp)
+        self.addCleanup(bad_cert_exit.close)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            closed_port = s.getsockname()[1]
+
+        ca_cert = self.certs["ca"][0]
+        addon = smart_proxy.SmartProxyAddon()
+
+        for order_name, cert_ema, dead_ema in (("cert_then_refused", 10.0, 20.0), ("refused_then_cert", 20.0, 10.0)):
+            with self.subTest(order=order_name):
+                self.pool.nodes = []
+                self.pool.current_nodes.clear()
+                cert_node = smart_proxy.ProxyNode(
+                    "http", "127.0.0.1", bad_cert_exit.port, tier=smart_proxy.PRIMARY_NODE_TIER, ema_latency_ms=cert_ema
+                )
+                dead_node = smart_proxy.ProxyNode(
+                    "http", "127.0.0.1", closed_port, tier=smart_proxy.PRIMARY_NODE_TIER, ema_latency_ms=dead_ema
+                )
+                self.pool.update_nodes([cert_node, dead_node])
+
+                flow = _make_flow("https://badcert.test/mixed", client_id=f"mixed-{order_name}")
+                with patch.dict(os.environ, {"SSL_CERT_FILE": ca_cert}), patch.object(
+                    smart_proxy.logger, "warning"
+                ) as warn_mock:
+                    asyncio.run(addon.request(flow))
+                    warnings = [str(call.args[0]) for call in warn_mock.call_args_list if call.args]
+
+                self.assertIsNotNone(flow.response)
+                self.assertEqual(flow.response.status_code, 504)
+                body_lower = flow.response.content.decode("utf-8", errors="replace").lower()
+                self.assertNotIn("certificate", body_lower)
+                self.assertFalse(
+                    any("every attempted exit" in msg for msg in warnings),
+                    f"False 'every attempted exit' warning logged on mixed failure: {warnings}",
+                )
+                # Dead exit was globally quarantined; cert exit was not banned because no exit verified the site.
+                self.assertGreater(dead_node.global_cooldown_until, time.time())
+                self.assertEqual(cert_node.global_cooldown_until, 0.0)
+                self.assertEqual(cert_node.host_cooldowns, {})
 
     def test_item2_bad_site_cert_on_every_exit_returns_clear_error_without_banning_exits(self):
         """Item 2: When every exit fails cert checks, return a clear error and do not ban all exits."""
@@ -419,13 +612,20 @@ class TestUpstreamTLSVerification(unittest.TestCase):
 
         flow = _make_flow("https://badcert.test/page", client_id="bad-site-client")
         ca_cert = self.certs["ca"][0]
-        with patch.dict(os.environ, {"SSL_CERT_FILE": ca_cert}):
+        with patch.dict(os.environ, {"SSL_CERT_FILE": ca_cert}), patch.object(
+            smart_proxy.logger, "warning"
+        ) as warn_mock:
             asyncio.run(smart_proxy.SmartProxyAddon().request(flow))
+            warnings = [str(call.args[0]) for call in warn_mock.call_args_list if call.args]
 
         self.assertIsNotNone(flow.response)
         self.assertEqual(flow.response.status_code, 502)
         body_lower = flow.response.content.decode("utf-8", errors="replace").lower()
         self.assertIn("certificate", body_lower)
+        self.assertTrue(
+            any("every attempted exit" in msg for msg in warnings),
+            f"Expected 'every attempted exit' warning when all exits failed cert check: {warnings}",
+        )
         self.assertEqual(exit_a.connects, 1)
         self.assertEqual(exit_b.connects, 1)
         self.assertEqual(exit_a.http_requests, 0)
