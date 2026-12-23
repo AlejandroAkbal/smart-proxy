@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import concurrent.futures
+import contextlib
 import datetime
 import email.utils
 import enum
@@ -61,6 +62,7 @@ INITIAL_REQUEST_TIMEOUT = float(os.environ.get("INITIAL_REQUEST_TIMEOUT", "15.0"
 REPLAY_TIMEOUT = min(5.0, float(os.environ.get("REPLAY_TIMEOUT", "5.0")))
 UPSTREAM_CONNECT_TIMEOUT = float(os.environ.get("UPSTREAM_CONNECT_TIMEOUT", "10.0"))
 MAX_DECOMPRESSED_BYTES = int(os.environ.get("MAX_DECOMPRESSED_BYTES", str(20 * 1024 * 1024)))
+MAX_INTERIM_RESPONSES = 10
 ADAPTER_URL = os.environ.get("ADAPTER_URL", "").rstrip("/")
 ADAPTER_REFRESH_INTERVAL = int(os.environ.get("ADAPTER_REFRESH_INTERVAL", "300"))
 PROXY_AUTH = os.environ.get("PROXY_AUTH", "")
@@ -1019,6 +1021,7 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
     body = flow.request.content if flow.request.content else None
 
     conn = None
+    resp = None
     proxy_connected = False
     registered_socks: list[socket.socket] = []
     client_conn = getattr(flow, "client_conn", None)
@@ -1031,7 +1034,39 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
         # Allow upstream servers/proxies with extensive header sets
         http.client._MAXHEADERS = 1000
 
+        class DeadlineHTTPResponse(http.client.HTTPResponse):
+            def __init__(self, sock, *args, **kwargs):
+                self._raw_sock = sock
+                self._interim_count = 0
+                super().__init__(sock, *args, **kwargs)
+
+            def _read_status(self):
+                remaining = check_deadline()
+                if self._raw_sock:
+                    self._raw_sock.settimeout(remaining)
+                version, status, reason = super()._read_status()
+                if 100 <= status < 200 and status != http.client.SWITCHING_PROTOCOLS:
+                    self._interim_count += 1
+                    if self._interim_count > MAX_INTERIM_RESPONSES:
+                        raise http.client.HTTPException(
+                            f"Too many interim 1xx responses (>{MAX_INTERIM_RESPONSES})"
+                        )
+                return version, status, reason
+
+            def begin(self, *args, **kwargs):
+                while True:
+                    super().begin(*args, **kwargs)
+                    if not (100 <= self.status < 200 and self.status != http.client.SWITCHING_PROTOCOLS):
+                        return
+                    # Python's http.client only skips 100 Continue. Reset parsed header state
+                    # and read the next response on the same buffered stream (self.fp).
+                    self.headers = self.msg = None
+                    self.version = self.status = self.code = self.reason = http.client._UNKNOWN
+                    self.chunked = self.chunk_left = self.length = self.will_close = http.client._UNKNOWN
+
         class ClosingTunnelHTTPConnection(http.client.HTTPConnection):
+            response_class = DeadlineHTTPResponse
+
             def _tunnel(self):
                 connect = b"CONNECT %s:%d HTTP/1.0\r\n" % (
                     self._tunnel_host.encode("ascii"),
@@ -1102,10 +1137,11 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
             conn.sock.settimeout(check_deadline())
         resp = conn.getresponse()
         # This proxy terminates upstream sockets per request and does not support
-        # HTTP 1xx interim responses or 101 protocol upgrades. Passing 101 to
-        # mitmproxy upgrades HttpStream into TCPLayer/WebsocketLayer, bypassing the
-        # upstream pool and looping on synthesized responses.
-        if 100 <= resp.status < 200:
+        # HTTP 101 protocol upgrades. Passing 101 to mitmproxy upgrades HttpStream
+        # into TCPLayer/WebsocketLayer, bypassing the upstream pool and looping on
+        # synthesized responses. Other 1xx interim statuses are read past in
+        # DeadlineHTTPResponse.begin().
+        if resp.status == http.client.SWITCHING_PROTOCOLS:
             kind = UpstreamFailureKind.DESTINATION if is_https else UpstreamFailureKind.PROXY_CONNECT
             logger.warning(
                 f"[SmartProxy] Rejected unsupported HTTP {resp.status} response via {node.key} ({kind.value})"
@@ -1176,6 +1212,9 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
         for s in registered_socks:
             if client_id and _active_addon:
                 _active_addon.unregister_active_socket(client_id, s)
+        if resp is not None:
+            with contextlib.suppress(OSError):
+                resp.close()
         if conn is not None:
             try:
                 conn.close()
@@ -1502,16 +1541,6 @@ class SmartProxyAddon:
             except Exception as e:
                 logger.warning(f"[SmartProxy] Attempt {attempt} on {node.key} failed: {e}")
                 failure_kind = UpstreamFailureKind.PROXY_CONNECT
-                resp = None
-
-            if resp is not None and 100 <= resp.status_code < 200:
-                is_https = urllib.parse.urlsplit(flow.request.url).scheme.lower() == "https"
-                failure_kind = (
-                    UpstreamFailureKind.DESTINATION if is_https else UpstreamFailureKind.PROXY_CONNECT
-                )
-                logger.warning(
-                    f"[SmartProxy] Rejected unsupported HTTP {resp.status_code} response via {node.key} ({failure_kind.value})"
-                )
                 resp = None
 
             if resp is not None:
