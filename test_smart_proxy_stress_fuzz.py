@@ -135,6 +135,21 @@ except ImportError:
 
 import smart_proxy
 
+
+def _make_flow(method: str = "GET", url: str = "http://example.com/test", headers: Optional[dict] = None, content: bytes = b""):
+    if hasattr(mitm_http.Request, "make"):
+        req = mitm_http.Request.make(method, url, content, headers or {})
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        flow = mitm_http.HTTPFlow(
+            Client(peername=("127.0.0.1", 0), sockname=("127.0.0.1", port)),
+            Server(address=(host, port)),
+        )
+        flow.request = req
+        return flow
+    return mitm_http.HTTPFlow(request=mitm_http.Request(method, url, headers=headers, content=content))
+
 # Test results tracker
 TEST_RESULTS = []
 
@@ -211,9 +226,7 @@ def test_protocol_edge_cases():
     server = RawSocketServer(trailer_handler)
     try:
         node = smart_proxy.ProxyNode(scheme="http", host="127.0.0.1", port=server.port)
-        flow = mitm_http.HTTPFlow(
-            request=mitm_http.Request("GET", f"http://127.0.0.1:{server.port}/chunked")
-        )
+        flow = _make_flow("GET", f"http://127.0.0.1:{server.port}/chunked")
         resp = smart_proxy._fetch_upstream_sync(flow, node, timeout=2.0)
         passed = resp is not None and resp.status_code == 200 and resp.content == b"Hello World"
         record_result("1.1 Chunked Trailers & Payload Assembly", passed, f"Payload: {resp.content if resp else None}")
@@ -246,9 +259,7 @@ def test_protocol_edge_cases():
     server = RawSocketServer(large_headers_handler)
     try:
         node = smart_proxy.ProxyNode(scheme="http", host="127.0.0.1", port=server.port)
-        flow = mitm_http.HTTPFlow(
-            request=mitm_http.Request("GET", f"http://127.0.0.1:{server.port}/large-headers")
-        )
+        flow = _make_flow("GET", f"http://127.0.0.1:{server.port}/large-headers")
         resp = smart_proxy._fetch_upstream_sync(flow, node, timeout=2.0)
         passed = resp is not None and resp.status_code == 200 and resp.content == b"LARGE"
         record_result("1.2 Large Headers (>64KB total)", passed, f"Status: {resp.status_code if resp else None}")
@@ -270,9 +281,7 @@ def test_protocol_edge_cases():
         server = RawSocketServer(connect_error_handler)
         try:
             node = smart_proxy.ProxyNode(scheme="http", host="127.0.0.1", port=server.port)
-            flow = mitm_http.HTTPFlow(
-                request=mitm_http.Request("GET", "https://example.com/tunnel-test")
-            )
+            flow = _make_flow("GET", "https://example.com/tunnel-test")
             expected_kind = (
                 smart_proxy.UpstreamFailureKind.PROXY_CONNECT
                 if code == 407
@@ -314,11 +323,10 @@ def test_protocol_edge_cases():
         ]
 
         for hdr_val, expected, case_name in auth_cases:
-            flow = mitm_http.HTTPFlow(
-                request=mitm_http.Request(
-                    "GET", "http://example.com/auth-test",
-                    headers={"Proxy-Authorization": hdr_val} if hdr_val else {}
-                )
+            flow = _make_flow(
+                "GET",
+                "http://example.com/auth-test",
+                headers={"Proxy-Authorization": hdr_val} if hdr_val else {},
             )
             res = smart_proxy._check_auth(flow)
             passed = res == expected
@@ -349,9 +357,7 @@ def test_protocol_edge_cases():
         node = smart_proxy.ProxyNode(
             scheme="http", host="127.0.0.1", port=server.port, auth="upstream_user:upstream_pass"
         )
-        flow = mitm_http.HTTPFlow(
-            request=mitm_http.Request("GET", f"http://127.0.0.1:{server.port}/leak-check")
-        )
+        flow = _make_flow("GET", f"http://127.0.0.1:{server.port}/leak-check")
         # Test HTTP plain request -> proxy-authorization should be present
         _ = smart_proxy._fetch_upstream_sync(flow, node, timeout=1.0)
         has_proxy_auth_http = "proxy-authorization" in received_headers
@@ -513,9 +519,7 @@ def test_deadlock_and_slowloris_timeouts():
     server = RawSocketServer(slowloris_handler)
     try:
         node = smart_proxy.ProxyNode(scheme="http", host="127.0.0.1", port=server.port)
-        flow = mitm_http.HTTPFlow(
-            request=mitm_http.Request("GET", f"http://127.0.0.1:{server.port}/slowloris")
-        )
+        flow = _make_flow("GET", f"http://127.0.0.1:{server.port}/slowloris")
         
         t0 = time.time()
         # Set REPLAY_TIMEOUT to 1.0s
@@ -553,9 +557,7 @@ def test_deadlock_and_slowloris_timeouts():
     server = RawSocketServer(blackhole_handler)
     try:
         node = smart_proxy.ProxyNode(scheme="http", host="127.0.0.1", port=server.port)
-        flow = mitm_http.HTTPFlow(
-            request=mitm_http.Request("GET", f"http://127.0.0.1:{server.port}/blackhole")
-        )
+        flow = _make_flow("GET", f"http://127.0.0.1:{server.port}/blackhole")
         t0 = time.time()
         try:
             resp = smart_proxy._fetch_upstream_sync(flow, node, timeout=0.8)
@@ -610,17 +612,13 @@ def test_payload_integrity_and_decompression():
         
         # PNG 16KB exact binary verification
         expected_png = bytes(range(256)) * 64
-        flow_png = mitm_http.HTTPFlow(
-            request=mitm_http.Request("GET", f"http://127.0.0.1:{server.port}/image.png")
-        )
+        flow_png = _make_flow("GET", f"http://127.0.0.1:{server.port}/image.png")
         resp_png = smart_proxy._fetch_upstream_sync(flow_png, node, timeout=2.0)
         png_passed = resp_png is not None and resp_png.content == expected_png
         record_result("4.1.1 PNG Binary Stream Integrity (All bytes 0x00-0xFF)", png_passed, f"Size: {len(resp_png.content) if resp_png else 0} bytes")
 
         # JPEG verification
-        flow_jpg = mitm_http.HTTPFlow(
-            request=mitm_http.Request("GET", f"http://127.0.0.1:{server.port}/image.jpg")
-        )
+        flow_jpg = _make_flow("GET", f"http://127.0.0.1:{server.port}/image.jpg")
         resp_jpg = smart_proxy._fetch_upstream_sync(flow_jpg, node, timeout=2.0)
         jpg_passed = (
             resp_jpg is not None

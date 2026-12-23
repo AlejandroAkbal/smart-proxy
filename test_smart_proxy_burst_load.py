@@ -4,6 +4,7 @@ import contextlib
 import os
 import shutil
 import socket
+import ssl
 import statistics
 import subprocess
 import tempfile
@@ -42,9 +43,41 @@ def _find_mitmdump_cmd() -> list[str] | None:
     return None
 
 
+def _create_temp_cert(tmpdir: str, cn: str = "alpha.test") -> tuple[str, str]:
+    cert = os.path.join(tmpdir, f"{cn}.crt")
+    key = os.path.join(tmpdir, f"{cn}.key")
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            f"/CN={cn}",
+            "-addext",
+            f"subjectAltName=DNS:{cn},DNS:*.test,IP:127.0.0.1",
+            "-keyout",
+            key,
+            "-out",
+            cert,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return cert, key
+
+
 class _AsyncServerThread:
-    def __init__(self):
+    def __init__(self, ssl_context: ssl.SSLContext | None = None):
         self.port = _free_port()
+        self.ssl_context = ssl_context
         self._loop = None
         self._server = None
         self._stop_evt = None
@@ -63,7 +96,7 @@ class _AsyncServerThread:
             async def _main():
                 self._stop_evt = asyncio.Event()
                 self._server = await asyncio.start_server(
-                    self._handle, "127.0.0.1", self.port, backlog=1024
+                    self._handle, "127.0.0.1", self.port, backlog=1024, ssl=self.ssl_context
                 )
                 ready.set()
                 await self._stop_evt.wait()
@@ -91,8 +124,8 @@ class _AsyncServerThread:
 
 
 class _FakeOriginServer(_AsyncServerThread):
-    def __init__(self, latency_s: float = 0.01):
-        super().__init__()
+    def __init__(self, latency_s: float = 0.01, ssl_context: ssl.SSLContext | None = None):
+        super().__init__(ssl_context=ssl_context)
         self.latency_s = latency_s
         self.counts: Counter[tuple[str, str]] = Counter()
         self.timestamps: dict[tuple[str, str], list[float]] = defaultdict(list)
@@ -139,6 +172,22 @@ class _FakeUpstreamProxy(_AsyncServerThread):
         self.origin_port = origin_port
         self.hang_seconds = hang_seconds
         self.accepted = 0
+        self.connect_counts: Counter[str] = Counter()
+
+    async def _relay(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            while True:
+                chunk = await reader.read(65536)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                await writer.drain()
+        except OSError:
+            pass
+        finally:
+            if writer.can_write_eof():
+                with contextlib.suppress(OSError):
+                    writer.write_eof()
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         self.accepted += 1
@@ -148,6 +197,23 @@ class _FakeUpstreamProxy(_AsyncServerThread):
                 return
             header_bytes = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
             lines = header_bytes.decode("latin-1", errors="replace").split("\r\n")
+            if lines[0].upper().startswith("CONNECT "):
+                target = lines[0].split()[1].split(":")[0].lower() if len(lines[0].split()) > 1 else "unknown"
+                self.connect_counts[target] += 1
+                oreader, owriter = await asyncio.open_connection("127.0.0.1", self.origin_port)
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await writer.drain()
+                t1 = asyncio.create_task(self._relay(reader, owriter))
+                t2 = asyncio.create_task(self._relay(oreader, writer))
+                try:
+                    await asyncio.gather(t1, t2)
+                finally:
+                    for t in (t1, t2):
+                        if not t.done():
+                            t.cancel()
+                    owriter.close()
+                return
+
             out_lines = [lines[0], f"X-Fake-Node: {self.node_id}"]
             for line in lines[1:]:
                 if line:
@@ -163,16 +229,13 @@ class _FakeUpstreamProxy(_AsyncServerThread):
                 await writer.drain()
             finally:
                 owriter.close()
-                await owriter.wait_closed()
-        except (OSError, TimeoutError, asyncio.IncompleteReadError, asyncio.CancelledError):
+        except (OSError, TimeoutError, asyncio.IncompleteReadError):
             pass
         finally:
             writer.close()
-            with contextlib.suppress(OSError, asyncio.CancelledError):
-                await writer.wait_closed()
 
 
-def _wait_port(port: int, timeout: float = 20.0):
+def _wait_port(port: int, timeout: float = 45.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -181,6 +244,21 @@ def _wait_port(port: int, timeout: float = 20.0):
         except OSError:
             time.sleep(0.1)
     raise RuntimeError(f"mitmdump did not bind port {port}")
+
+
+def _parse_http_response(raw: bytes, domain: str, elapsed: float):
+    if not raw:
+        return (0, domain, elapsed, {})
+    head, _, _ = raw.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1", errors="replace").split("\r\n")
+    parts = lines[0].split()
+    status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return (status, domain, elapsed, headers)
 
 
 async def _send_proxy_http(proxy_port: int, domain: str, req_id: int, timeout: float = 30.0):
@@ -197,26 +275,61 @@ async def _send_proxy_http(proxy_port: int, domain: str, req_id: int, timeout: f
         writer.write(req)
         await writer.drain()
         raw = await asyncio.wait_for(reader.read(65536), timeout=timeout)
-        elapsed = time.monotonic() - t0
-        if not raw:
-            return (0, domain, elapsed, {})
-        head, _, _ = raw.partition(b"\r\n\r\n")
-        lines = head.decode("latin-1", errors="replace").split("\r\n")
-        parts = lines[0].split()
-        status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
-        headers = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
-        return (status, domain, elapsed, headers)
+        return _parse_http_response(raw, domain, time.monotonic() - t0)
     finally:
         writer.close()
         with contextlib.suppress(OSError, asyncio.CancelledError):
             await writer.wait_closed()
 
 
-async def _drive_load(proxy_port: int, domain_rates: dict[str, float], duration_s: float):
+async def _send_proxy_https(
+    proxy_port: int,
+    domain: str,
+    req_id: int,
+    client_ssl_ctx: ssl.SSLContext,
+    timeout: float = 30.0,
+):
+    t0 = time.monotonic()
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection("127.0.0.1", proxy_port), timeout=10.0
+    )
+    try:
+        connect_req = (
+            f"CONNECT {domain}:443 HTTP/1.1\r\n"
+            f"Host: {domain}:443\r\n\r\n"
+        ).encode()
+        writer.write(connect_req)
+        await writer.drain()
+        connect_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
+        first_line = connect_head.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+        parts = first_line.split()
+        if len(parts) < 2 or parts[1] != "200":
+            code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            return (code, domain, time.monotonic() - t0, {})
+        await asyncio.wait_for(
+            writer.start_tls(client_ssl_ctx, server_hostname=domain), timeout=timeout
+        )
+        req = (
+            f"GET /item/{req_id} HTTP/1.1\r\n"
+            f"Host: {domain}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode()
+        writer.write(req)
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.read(65536), timeout=timeout)
+        return _parse_http_response(raw, domain, time.monotonic() - t0)
+    finally:
+        writer.close()
+        with contextlib.suppress(OSError, asyncio.CancelledError):
+            await writer.wait_closed()
+
+
+async def _drive_load(
+    proxy_port: int,
+    domain_rates: dict[str, float],
+    duration_s: float,
+    client_ssl_ctx: ssl.SSLContext | None = None,
+):
     tasks = []
     t_start = time.monotonic()
     req_id = 0
@@ -231,7 +344,12 @@ async def _drive_load(proxy_port: int, domain_rates: dict[str, float], duration_
             if delay > 0:
                 await asyncio.sleep(delay)
             req_id += 1
-            tasks.append(asyncio.create_task(_send_proxy_http(proxy_port, domain, req_id)))
+            if client_ssl_ctx is not None:
+                tasks.append(
+                    asyncio.create_task(_send_proxy_https(proxy_port, domain, req_id, client_ssl_ctx))
+                )
+            else:
+                tasks.append(asyncio.create_task(_send_proxy_http(proxy_port, domain, req_id)))
 
     await asyncio.gather(*(drive_domain(d, r) for d, r in domain_rates.items()))
     return await asyncio.gather(*tasks)
@@ -532,6 +650,228 @@ class TestPerDomainBucketsAndIsolation(unittest.TestCase):
         self.assertEqual(node.global_cooldown_until, 0.0)
         self.assertNotIn("queued.test", node.host_cooldowns)
 
+    def test_queue_delay_before_connect_completes_does_not_penalize_exit(self):
+        """A worker that waited in the queue and timed out before getting a full connect
+        window must be treated as a queue timeout with zero penalty on the exit.
+        """
+        node = smart_proxy.ProxyNode("http", "127.0.0.1", 8080, tier=smart_proxy.PRIMARY_NODE_TIER)
+        self.pool.update_nodes([node])
+        addon = smart_proxy.SmartProxyAddon()
+        gate = threading.Event()
+        connect_entered = threading.Event()
+        stop_connect = threading.Event()
+        single_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(single_exec.shutdown, wait=False)
+        self.addCleanup(stop_connect.set)
+        blocker = single_exec.submit(gate.wait, 5.0)
+
+        def slow_connect(*_args, **_kwargs):
+            connect_entered.set()
+            stop_connect.wait(1.0)
+            raise TimeoutError("connect interrupted after queue delay")
+
+        async def run():
+            flow = self._flow(domain="queued-connect.test", client_id="q-conn-1")
+
+            async def release_blocker():
+                await asyncio.sleep(0.25)
+                gate.set()
+
+            with patch.object(smart_proxy, "_WORKER_EXECUTOR", single_exec), patch.object(
+                smart_proxy, "INITIAL_REQUEST_TIMEOUT", 0.50
+            ), patch.object(smart_proxy, "UPSTREAM_CONNECT_TIMEOUT", 10.0), patch.object(
+                smart_proxy, "GLOBAL_REQUEST_TIMEOUT", 2.0
+            ), patch.object(smart_proxy, "MAX_ATTEMPTS_PER_REQUEST", 1), patch.object(
+                smart_proxy, "COOLDOWN_SECONDS", 600
+            ), patch.object(socket, "create_connection", side_effect=slow_connect):
+                releaser = asyncio.create_task(release_blocker())
+                await addon.request(flow)
+                await releaser
+            return flow
+
+        try:
+            flow = asyncio.run(run())
+        finally:
+            gate.set()
+            stop_connect.set()
+            blocker.result(timeout=2.0)
+
+        now = time.time()
+        self.assertTrue(connect_entered.is_set(), "worker never reached connect()")
+        self.assertEqual(flow.response.status_code, 504)
+        self.assertEqual(node.failure_count, 0)
+        self.assertEqual(node.global_cooldown_until, 0.0)
+        self.assertEqual(node.host_cooldowns, {})
+        self.assertTrue(node.is_available_for("other.test", now))
+
+    def test_primary_connect_timeout_uses_progressive_backoff_and_adapter_quarantines_immediately(self):
+        """A first connect timeout on a configured (primary) exit must use the short progressive
+        backoff steps and escalate on repeated failures, while a dead adapter exit leaves immediately.
+        """
+        primary = smart_proxy.ProxyNode("http", "127.0.0.1", 8081, tier=smart_proxy.PRIMARY_NODE_TIER)
+        adapter = smart_proxy.ProxyNode("http", "127.0.0.1", 8082, tier=smart_proxy.ADAPTER_NODE_TIER)
+        addon = smart_proxy.SmartProxyAddon()
+
+        def stall_connect(*_args, **_kwargs):
+            time.sleep(0.4)
+            raise TimeoutError("connect stalled")
+
+        # 1. Single slow connect on primary exit gets 5s backoff (not 600s).
+        self.pool.update_nodes([primary])
+        with patch.object(smart_proxy, "INITIAL_REQUEST_TIMEOUT", 0.20), patch.object(
+            smart_proxy, "UPSTREAM_CONNECT_TIMEOUT", 10.0
+        ), patch.object(smart_proxy, "GLOBAL_REQUEST_TIMEOUT", 2.0), patch.object(
+            smart_proxy, "MAX_ATTEMPTS_PER_REQUEST", 1
+        ), patch.object(smart_proxy, "COOLDOWN_SECONDS", 600), patch.object(
+            socket, "create_connection", side_effect=stall_connect
+        ):
+            flow = self._flow(domain="site-a.test", client_id="slow-conn-1")
+            asyncio.run(addon.request(flow))
+
+        remaining = primary.global_cooldown_until - time.time()
+        self.assertEqual(flow.response.status_code, 504)
+        self.assertGreater(remaining, 0.0)
+        self.assertLessEqual(remaining, 6.0, f"expected ~5s backoff, got {remaining:.1f}s")
+        self.assertEqual(primary.global_failure_streak, 1)
+
+        # 2. Repeated failures on a truly dead primary exit escalate 5 -> 15 -> 30 -> 60 -> 600s,
+        #    same-wave duplicates do not escalate, and a clean success resets the streak.
+        dead_primary = smart_proxy.ProxyNode("http", "127.0.0.1", 8083, tier=smart_proxy.PRIMARY_NODE_TIER)
+        self.pool.update_nodes([dead_primary])
+        now = 1000.0
+        with patch.object(smart_proxy, "COOLDOWN_SECONDS", 600):
+            # Same-wave concurrent timeouts stay at 5s.
+            with patch.object(smart_proxy.time, "time", return_value=now):
+                applied = [
+                    self.pool.mark_global_failed(
+                        dead_primary,
+                        expected_generation=0,
+                        connect_timeout=True,
+                        expected_failure_wave=0,
+                    )
+                    for _ in range(4)
+                ]
+            self.assertEqual(applied, [True, False, False, False])
+            self.assertAlmostEqual(dead_primary.global_cooldown_until - now, 5.0, delta=0.01)
+
+            # Sequential probes after each backoff expires escalate through the remaining steps.
+            for expected in (15.0, 30.0, 60.0, 600.0):
+                now = dead_primary.global_cooldown_until + 1.0
+                wave = dead_primary.global_failure_wave
+                with patch.object(smart_proxy.time, "time", return_value=now):
+                    self.assertTrue(
+                        self.pool.mark_global_failed(
+                            dead_primary,
+                            expected_generation=0,
+                            connect_timeout=True,
+                            expected_failure_wave=wave,
+                        )
+                    )
+                self.assertAlmostEqual(dead_primary.global_cooldown_until - now, expected, delta=0.01)
+
+            # Success resets the streak back to the first 5s step.
+            dead_primary.record_success(25.0, domain="site-a.test")
+            now += 700.0
+            with patch.object(smart_proxy.time, "time", return_value=now):
+                self.assertTrue(
+                    self.pool.mark_global_failed(
+                        dead_primary,
+                        expected_generation=dead_primary.health_generation,
+                        connect_timeout=True,
+                        expected_failure_wave=dead_primary.global_failure_wave,
+                    )
+                )
+            self.assertAlmostEqual(dead_primary.global_cooldown_until - now, 5.0, delta=0.01)
+
+        # 3. Adapter-tier exit still leaves rotation immediately for full COOLDOWN_SECONDS.
+        self.pool.update_nodes([adapter])
+        with patch.object(smart_proxy, "INITIAL_REQUEST_TIMEOUT", 0.20), patch.object(
+            smart_proxy, "UPSTREAM_CONNECT_TIMEOUT", 10.0
+        ), patch.object(smart_proxy, "GLOBAL_REQUEST_TIMEOUT", 2.0), patch.object(
+            smart_proxy, "MAX_ATTEMPTS_PER_REQUEST", 1
+        ), patch.object(smart_proxy, "COOLDOWN_SECONDS", 600), patch.object(
+            socket, "create_connection", side_effect=stall_connect
+        ):
+            asyncio.run(addon.request(self._flow(domain="site-a.test", client_id="slow-conn-adapter")))
+        self.assertGreater(adapter.global_cooldown_until - time.time(), 590.0)
+
+    def test_same_wave_blocked_statuses_and_429_do_not_escalate_or_shorten_retry_after(self):
+        """Concurrent same-wave 502/503/403 replies must stay at the first 5s step, concurrent
+        429s must stay at 10s (count=1), and real Retry-After deadlines must never be shortened.
+        """
+        addon = smart_proxy.SmartProxyAddon()
+
+        async def run_wave(responses):
+            self.pool.nodes = []
+            self.pool.retained_nodes.clear()
+            self.pool.current_nodes.clear()
+            node = smart_proxy.ProxyNode("http", "127.0.0.1", 8084, tier=smart_proxy.PRIMARY_NODE_TIER)
+            self.pool.update_nodes([node])
+            barrier = threading.Barrier(len(responses))
+            idx_lock = threading.Lock()
+            next_idx = [0]
+
+            def fetch_blocked(_flow, _node, _timeout):
+                with idx_lock:
+                    my_idx = next_idx[0]
+                    next_idx[0] += 1
+                barrier.wait(timeout=2.0)
+                status, headers = responses[my_idx]
+                return smart_proxy.mitm_http.Response.make(status, b"blocked", headers)
+
+            flows = [self._flow(domain="wave.test", client_id=f"w-{i}") for i in range(len(responses))]
+            with patch.object(smart_proxy, "COOLDOWN_SECONDS", 600), patch.object(
+                smart_proxy, "_fetch_upstream_sync", side_effect=fetch_blocked
+            ):
+                await asyncio.gather(*(addon.request(f) for f in flows))
+            return node
+
+        # 6 concurrent 502, 503, and 403 replies each stay at the first 5s backoff.
+        for status in (502, 503, 403):
+            node = asyncio.run(run_wave([(status, {}) for _ in range(6)]))
+            cd = node.host_cooldowns["wave.test"] - time.time()
+            self.assertEqual(node.host_failure_counts.get("wave.test"), 1, f"status {status}")
+            self.assertGreater(cd, 2.0, f"status {status}")
+            self.assertLessEqual(cd, 6.0, f"status {status} escalated to {cd:.1f}s")
+
+        # 6 concurrent 429s without Retry-After stay at 10s (count=1, not 300s).
+        node_429 = asyncio.run(run_wave([(429, {}) for _ in range(6)]))
+        cd_429 = node_429.rate_limit_until["wave.test"] - time.time()
+        self.assertEqual(node_429.consecutive_rate_limits.get("wave.test"), 1)
+        self.assertGreater(cd_429, 7.0)
+        self.assertLessEqual(cd_429, 11.0, f"429 wave escalated to {cd_429:.1f}s")
+
+        # A subsequent sequential 429 started in the next wave DOES escalate to 20s (count=2).
+        next_wave = node_429.rate_limit_waves["wave.test"]
+        with patch.object(smart_proxy.time, "time", return_value=node_429.rate_limit_until["wave.test"] + 1.0):
+            self.assertTrue(
+                self.pool.mark_host_rate_limit(
+                    node_429, "wave.test", expected_rate_limit_wave=next_wave
+                )
+            )
+            self.assertEqual(node_429.consecutive_rate_limits.get("wave.test"), 2)
+            self.assertAlmostEqual(
+                node_429.rate_limit_until["wave.test"] - smart_proxy.time.time(), 20.0, delta=0.1
+            )
+
+        # Concurrent 429s with real Retry-After values keep count=1 and never shorten the longest deadline.
+        node_ra = asyncio.run(
+            run_wave(
+                [
+                    (429, {"Retry-After": "45"}),
+                    (429, {"Retry-After": "120"}),
+                    (429, {"Retry-After": "10"}),
+                    (429, {}),
+                    (429, {}),
+                    (429, {}),
+                ]
+            )
+        )
+        cd_ra = node_ra.rate_limit_until["wave.test"] - time.time()
+        self.assertEqual(node_ra.consecutive_rate_limits.get("wave.test"), 1)
+        self.assertGreater(cd_ra, 115.0, f"real Retry-After shortened to {cd_ra:.1f}s")
+        self.assertGreaterEqual(node_ra.host_cooldowns["wave.test"], node_ra.rate_limit_until["wave.test"])
+
     def test_long_steady_load_has_flat_bounded_memory(self):
         nodes = [
             smart_proxy.ProxyNode("http", "127.0.0.1", 9000 + i, rate_limit_rps=100.0, bucket_capacity=5.0)
@@ -569,6 +909,7 @@ class TestPerDomainBucketsAndIsolation(unittest.TestCase):
             self.assertLessEqual(len(n.host_cooldowns), 500)
             self.assertLessEqual(len(n.host_failure_counts), 500)
             self.assertLessEqual(len(n.host_failure_waves), 500)
+            self.assertLessEqual(len(n.rate_limit_waves), 500)
             self.assertLessEqual(len(n.rate_limit_until), 500)
         self.assertLess(end_current - base_current, 2 * 1024 * 1024)
 
@@ -591,8 +932,16 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
         domain_rates: dict[str, float],
         duration_s: float,
         env_extra: dict[str, str] | None = None,
+        use_https: bool = False,
     ):
-        origin = _FakeOriginServer(latency_s=0.015)
+        confdir = tempfile.mkdtemp(prefix="mitm-load-")
+        origin_ssl_ctx = None
+        if use_https:
+            cert, key = _create_temp_cert(confdir, cn="alpha.test")
+            origin_ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            origin_ssl_ctx.load_cert_chain(certfile=cert, keyfile=key)
+
+        origin = _FakeOriginServer(latency_s=0.015, ssl_context=origin_ssl_ctx)
         origin.start()
         proxies = [_FakeUpstreamProxy(f"fast{i+1}", origin.port) for i in range(num_fast)]
         proxies += [_FakeUpstreamProxy(f"hang{i+1}", origin.port, hang_seconds=20.0) for i in range(num_hanging)]
@@ -600,7 +949,6 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
             p.start()
 
         proxy_port = _free_port()
-        confdir = tempfile.mkdtemp(prefix="mitm-load-")
         log_path = os.path.join(confdir, "mitmdump.log")
         script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "smart_proxy.py")
 
@@ -632,8 +980,22 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
         with open(log_path, "w") as log_file:
             proc = subprocess.Popen(cmd, env=env, stdout=log_file, stderr=subprocess.STDOUT)
             try:
-                _wait_port(proxy_port, timeout=20.0)
-                results = asyncio.run(_drive_load(proxy_port, domain_rates, duration_s))
+                _wait_port(proxy_port, timeout=45.0)
+                client_ssl_ctx = None
+                if use_https:
+                    ca_path = os.path.join(confdir, "mitmproxy-ca-cert.pem")
+                    deadline = time.monotonic() + 10.0
+                    while not os.path.exists(ca_path) and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    client_ssl_ctx = ssl.create_default_context(cafile=ca_path)
+                    # Warm up MITM leaf certs for each domain before timing the burst.
+                    async def _warmup():
+                        for idx, dom in enumerate(domain_rates):
+                            await _send_proxy_https(proxy_port, dom, -(idx + 1), client_ssl_ctx)
+                    asyncio.run(_warmup())
+                results = asyncio.run(
+                    _drive_load(proxy_port, domain_rates, duration_s, client_ssl_ctx=client_ssl_ctx)
+                )
             finally:
                 proc.terminate()
                 try:
@@ -648,6 +1010,27 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
             logs = f.read()
         shutil.rmtree(confdir, ignore_errors=True)
         return results, origin, logs
+
+    def test_https_multi_domain_burst_zero_504s_and_low_latency(self):
+        """Real HTTPS (CONNECT + TLS MITM + upstream CONNECT+TLS) multi-domain burst."""
+        if not shutil.which("openssl"):
+            self.skipTest("openssl binary is required for HTTPS load test")
+        domain_rates = {"alpha.test": 6.0, "beta.test": 4.0}
+        results, origin, logs = self._run_mitmdump_load(
+            num_fast=6,
+            num_hanging=0,
+            domain_rates=domain_rates,
+            duration_s=12.0,
+            use_https=True,
+        )
+        statuses = Counter(r[0] for r in results)
+        lats = sorted(r[2] for r in results)
+        med = statistics.median(lats)
+        self.assertEqual(statuses[504], 0, f"Unexpected HTTPS 504s: {statuses}")
+        self.assertEqual(statuses[200], len(results), f"Not all HTTPS 200: {statuses}")
+        self.assertEqual(logs.count("exceeded global budget"), 0)
+        self.assertLess(med, 2.0, f"HTTPS median latency too high: {med:.3f}s")
+        self.assertEqual(sum(origin.counts.values()), len(results) + len(domain_rates))
 
     def test_multi_domain_burst_zero_504s_and_low_latency(self):
         """Reproduces the 6-exit multi-domain burst (14 req/s across 3 sites, RATE_LIMIT_RPS=1.5).

@@ -50,6 +50,16 @@ MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "10"))
 PRIMARY_NODE_TIER = 0
 ADAPTER_NODE_TIER = 1
 HOST_FAILURE_BACKOFF_SECONDS = (5.0, 15.0, 30.0, 60.0)
+
+
+def _backoff_for_streak(streak: int) -> float:
+    if streak <= len(HOST_FAILURE_BACKOFF_SECONDS):
+        cooldown = HOST_FAILURE_BACKOFF_SECONDS[streak - 1]
+    else:
+        cooldown = float(COOLDOWN_SECONDS)
+    return min(cooldown, float(COOLDOWN_SECONDS))
+
+
 _configured_attempt_limit = os.environ.get(
     "MAX_ATTEMPTS_PER_REQUEST",
     os.environ.get("MAX_ATTEMPTS", str(MAX_RETRIES + 1)),
@@ -165,6 +175,9 @@ class ProxyNode:
     tier: int = PRIMARY_NODE_TIER
     host_failure_counts: dict[str, int] = field(default_factory=dict)
     host_failure_waves: dict[str, int] = field(default_factory=dict)
+    rate_limit_waves: dict[str, int] = field(default_factory=dict)
+    global_failure_streak: int = 0
+    global_failure_wave: int = 0
     in_flight: int = 0
     _token_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
@@ -265,6 +278,8 @@ class ProxyNode:
     def record_success(self, duration_ms: float, domain: Optional[str] = None):
         self.health_generation += 1
         self.success_count += 1
+        self.global_failure_streak = 0
+        self.global_failure_wave = 0
         self.ema_latency_ms = (0.25 * duration_ms) + (0.75 * self.ema_latency_ms)
         if domain:
             if len(self.host_health_generations) >= MAX_STICKY_DOMAINS and domain not in self.host_health_generations:
@@ -277,6 +292,7 @@ class ProxyNode:
                     self.host_health_generations.pop(k, None)
             self.host_health_generations[domain] = self.host_health_generations.get(domain, 0) + 1
             self.consecutive_rate_limits.pop(domain, None)
+            self.rate_limit_waves.pop(domain, None)
             self.host_failure_counts.pop(domain, None)
             self.host_failure_waves.pop(domain, None)
 
@@ -286,24 +302,41 @@ class ProxyNode:
         retry_after_s: Optional[float] = None,
         expected_generation: Optional[int] = None,
         count_event: bool = True,
+        expected_rate_limit_wave: Optional[int] = None,
     ) -> bool:
         if expected_generation is not None and self.host_health_generations.get(domain, 0) != expected_generation:
             return False
         now = time.time()
-        count = self.consecutive_rate_limits.get(domain, 0) + 1
-        if count_event:
-            self.consecutive_rate_limits[domain] = count
+        previous_until = self.rate_limit_until.get(domain, 0.0)
+        current_wave = self.rate_limit_waves.get(domain, 0)
+        same_wave = (
+            expected_rate_limit_wave is not None
+            and previous_until > now
+            and current_wave != expected_rate_limit_wave
+        )
+        if same_wave and retry_after_s is None:
+            return False
 
-        if len(self.consecutive_rate_limits) >= 500:
-            sorted_domains = list(self.consecutive_rate_limits.keys())
-            for d in sorted_domains[:100]:
-                self.consecutive_rate_limits.pop(d, None)
-
-        if retry_after_s is not None:
+        if same_wave:
+            # Honor a real Retry-After from a concurrent response without re-escalating the streak.
             cooldown = retry_after_s
         else:
-            exp = min(count - 1, 5)
-            cooldown = min(10.0 * (2 ** exp), 300.0)
+            count = self.consecutive_rate_limits.get(domain, 0) + 1
+            if count_event:
+                self.consecutive_rate_limits[domain] = count
+                self.rate_limit_waves[domain] = current_wave + 1
+
+            if len(self.consecutive_rate_limits) >= 500:
+                sorted_domains = list(self.consecutive_rate_limits.keys())
+                for d in sorted_domains[:100]:
+                    self.consecutive_rate_limits.pop(d, None)
+                    self.rate_limit_waves.pop(d, None)
+
+            if retry_after_s is not None:
+                cooldown = retry_after_s
+            else:
+                exp = min(count - 1, 5)
+                cooldown = min(10.0 * (2 ** exp), 300.0)
 
         if len(self.host_cooldowns) >= 500:
             active = {k: v for k, v in self.host_cooldowns.items() if v > now}
@@ -370,19 +403,43 @@ class ProxyNode:
         streak += 1
         self.host_failure_counts[domain] = streak
         self.host_failure_waves[domain] = current_wave + 1
-        if streak <= len(HOST_FAILURE_BACKOFF_SECONDS):
-            cooldown = HOST_FAILURE_BACKOFF_SECONDS[streak - 1]
-        else:
-            cooldown = float(COOLDOWN_SECONDS)
-        cooldown = min(cooldown, float(COOLDOWN_SECONDS))
+        cooldown = _backoff_for_streak(streak)
         self.host_cooldowns[domain] = max(previous_until, now + cooldown)
         return True
 
-    def record_global_failure(self, expected_generation: Optional[int] = None) -> bool:
+    def record_global_failure(
+        self,
+        expected_generation: Optional[int] = None,
+        *,
+        connect_timeout: bool = False,
+        expected_failure_wave: Optional[int] = None,
+    ) -> bool:
         if expected_generation is not None and self.health_generation != expected_generation:
             return False
+        now = time.time()
+        previous_until = self.global_cooldown_until
+        if (
+            connect_timeout
+            and self.tier == PRIMARY_NODE_TIER
+            and expected_failure_wave is not None
+            and previous_until > now
+            and self.global_failure_wave != expected_failure_wave
+        ):
+            return False
+
         self.failure_count += 1
-        self.global_cooldown_until = time.time() + COOLDOWN_SECONDS
+        if connect_timeout and self.tier == PRIMARY_NODE_TIER:
+            if previous_until > 0.0 and now > previous_until + max(float(COOLDOWN_SECONDS), 60.0):
+                self.global_failure_streak = 0
+            self.global_failure_streak += 1
+            self.global_failure_wave += 1
+            cooldown = _backoff_for_streak(self.global_failure_streak)
+        else:
+            self.global_failure_streak = len(HOST_FAILURE_BACKOFF_SECONDS) + 1
+            self.global_failure_wave += 1
+            cooldown = float(COOLDOWN_SECONDS)
+
+        self.global_cooldown_until = max(previous_until, now + cooldown)
         self.ema_latency_ms += 1500.0
         return True
 
@@ -435,7 +492,7 @@ def _parse_rate_limits(raw: str) -> dict[str, tuple[float, float]]:
 
 
 RATE_LIMITS = _parse_rate_limits(os.environ.get("RATE_LIMITS", ""))
-if RATE_LIMITS or RATE_LIMIT_MAX_WAIT < math.inf:
+if RATE_LIMITS or math.isfinite(RATE_LIMIT_MAX_WAIT):
     logger.info(f"[SmartProxy] Rate limits: {RATE_LIMITS} max_wait={RATE_LIMIT_MAX_WAIT:g}s")
 
 
@@ -768,17 +825,35 @@ class StickyLatencyPool:
         retry_after_s: Optional[float] = None,
         expected_generation: Optional[int] = None,
         count_event: bool = True,
+        expected_rate_limit_wave: Optional[int] = None,
     ) -> bool:
         with self.lock:
-            if not node.record_host_rate_limit(domain, retry_after_s, expected_generation, count_event):
+            if not node.record_host_rate_limit(
+                domain,
+                retry_after_s,
+                expected_generation,
+                count_event,
+                expected_rate_limit_wave=expected_rate_limit_wave,
+            ):
                 return False
             if self.current_nodes.get(domain) and self.current_nodes[domain].key == node.key:
                 self.current_nodes.pop(domain, None)
             return True
 
-    def mark_global_failed(self, node: ProxyNode, expected_generation: Optional[int] = None) -> bool:
+    def mark_global_failed(
+        self,
+        node: ProxyNode,
+        expected_generation: Optional[int] = None,
+        *,
+        connect_timeout: bool = False,
+        expected_failure_wave: Optional[int] = None,
+    ) -> bool:
         with self.lock:
-            if not node.record_global_failure(expected_generation):
+            if not node.record_global_failure(
+                expected_generation,
+                connect_timeout=connect_timeout,
+                expected_failure_wave=expected_failure_wave,
+            ):
                 return False
             for domain, cur in list(self.current_nodes.items()):
                 if cur.key == node.key:
@@ -1151,8 +1226,16 @@ class _AttemptControl:
         self.started = threading.Event()
         self.proxy_connected = threading.Event()
         self.entered_real_fetch = False
+        self.connect_started_at: Optional[float] = None
         self._lock = threading.Lock()
         self._socks: set[socket.socket] = set()
+
+    def had_full_connect_timeout(self, required_timeout: float, now: Optional[float] = None) -> bool:
+        if self.connect_started_at is None:
+            return False
+        elapsed = (time.monotonic() if now is None else now) - self.connect_started_at
+        tolerance = min(0.25, required_timeout * 0.1)
+        return elapsed >= max(0.0, required_timeout - tolerance)
 
     def add_socket(self, sock: socket.socket) -> bool:
         with self._lock:
@@ -1336,6 +1419,8 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
 
         def tracked_create_connection(*args, **kwargs):
             nonlocal proxy_connected
+            if attempt_control is not None and attempt_control.connect_started_at is None:
+                attempt_control.connect_started_at = time.monotonic()
             sock = create_connection(*args, **kwargs)
             proxy_connected = True
             if attempt_control is not None:
@@ -1466,20 +1551,38 @@ def _record_blocked_status(
     resp: mitm_http.Response,
     resp_sample: bytes,
     expected_generation: Optional[int] = None,
+    expected_failure_wave: Optional[int] = None,
+    expected_rate_limit_wave: Optional[int] = None,
 ):
     is_challenge = bool(CHALLENGE_RE.search(resp_sample))
     headers = resp.headers if resp.headers else {}
     retry_after_raw = headers.get("retry-after") or headers.get("Retry-After")
     if not is_challenge and (resp.status_code == 429 or (resp.status_code == 503 and retry_after_raw)):
         retry_after_s = parse_retry_after(retry_after_raw)
-        pool.mark_host_rate_limit(node, domain, retry_after_s, expected_generation)
+        pool.mark_host_rate_limit(
+            node,
+            domain,
+            retry_after_s,
+            expected_generation,
+            expected_rate_limit_wave=expected_rate_limit_wave,
+        )
     else:
-        pool.mark_host_failed(node, domain, expected_generation)
+        pool.mark_host_failed(
+            node,
+            domain,
+            expected_generation,
+            expected_failure_wave=expected_failure_wave,
+        )
         if retry_after_raw:
             retry_after_s = parse_retry_after(retry_after_raw)
             if retry_after_s is not None:
                 pool.mark_host_rate_limit(
-                    node, domain, retry_after_s, expected_generation, count_event=False
+                    node,
+                    domain,
+                    retry_after_s,
+                    expected_generation,
+                    count_event=False,
+                    expected_rate_limit_wave=expected_rate_limit_wave,
                 )
 
 
@@ -1774,11 +1877,12 @@ class SmartProxyAddon:
             attempt_generation = node.health_generation
             attempt_host_generation = node.host_health_generations.get(domain, 0)
             attempt_host_failure_wave = node.host_failure_waves.get(domain, 0)
+            attempt_rate_limit_wave = node.rate_limit_waves.get(domain, 0)
+            attempt_global_failure_wave = node.global_failure_wave
 
-            if attempt == 1:
-                attempt_timeout = min(INITIAL_REQUEST_TIMEOUT, remaining_budget)
-            else:
-                attempt_timeout = min(REPLAY_TIMEOUT, remaining_budget)
+            nominal_attempt_timeout = INITIAL_REQUEST_TIMEOUT if attempt == 1 else REPLAY_TIMEOUT
+            attempt_timeout = min(nominal_attempt_timeout, remaining_budget)
+            required_connect_timeout = min(UPSTREAM_CONNECT_TIMEOUT, nominal_attempt_timeout)
 
             logger.info(
                 f"[SmartProxy] Attempt {attempt} for {method} {flow.request.url} via {node.key} "
@@ -1789,6 +1893,7 @@ class SmartProxyAddon:
             attempt_started = time.monotonic()
             failure_kind = UpstreamFailureKind.PROXY_CONNECT
             executor_queue_timeout = False
+            connect_timeout_failure = False
             attempt_control = _AttemptControl()
             pool.enter_in_flight(node)
             try:
@@ -1807,7 +1912,12 @@ class SmartProxyAddon:
                     executor_queue_timeout = True
                     failure_kind = UpstreamFailureKind.DESTINATION
                 elif attempt_control.entered_real_fetch and not attempt_control.proxy_connected.is_set():
-                    failure_kind = UpstreamFailureKind.PROXY_CONNECT
+                    if attempt_control.had_full_connect_timeout(required_connect_timeout):
+                        failure_kind = UpstreamFailureKind.PROXY_CONNECT
+                        connect_timeout_failure = True
+                    else:
+                        executor_queue_timeout = True
+                        failure_kind = UpstreamFailureKind.DESTINATION
                 else:
                     failure_kind = UpstreamFailureKind.DESTINATION
                 resp = None
@@ -1816,6 +1926,13 @@ class SmartProxyAddon:
                 raise
             except UpstreamFetchError as e:
                 failure_kind = e.kind
+                if failure_kind == UpstreamFailureKind.PROXY_CONNECT and isinstance(e.cause, TimeoutError):
+                    if attempt_control.entered_real_fetch and not attempt_control.had_full_connect_timeout(
+                        required_connect_timeout
+                    ):
+                        executor_queue_timeout = True
+                    else:
+                        connect_timeout_failure = True
                 resp = None
             except Exception as e:
                 logger.warning(f"[SmartProxy] Attempt {attempt} on {node.key} failed: {e}")
@@ -1851,20 +1968,36 @@ class SmartProxyAddon:
                             domain=domain if resp_status < 400 else None,
                         )
                     else:
-                        _record_blocked_status(node, domain, resp, resp_sample, attempt_host_generation)
+                        _record_blocked_status(
+                            node,
+                            domain,
+                            resp,
+                            resp_sample,
+                            attempt_host_generation,
+                            expected_failure_wave=attempt_host_failure_wave,
+                            expected_rate_limit_wave=attempt_rate_limit_wave,
+                        )
                     return
                 else:
                     logger.warning(
                         f"[SmartProxy] Attempt {attempt} on {node.key} returned status {resp_status}/challenge. Quarantining for {domain}..."
                     )
-                    _record_blocked_status(node, domain, resp, resp_sample, attempt_host_generation)
+                    _record_blocked_status(
+                        node,
+                        domain,
+                        resp,
+                        resp_sample,
+                        attempt_host_generation,
+                        expected_failure_wave=attempt_host_failure_wave,
+                        expected_rate_limit_wave=attempt_rate_limit_wave,
+                    )
             else:
                 if failure_kind == UpstreamFailureKind.CALLER_CANCELLED:
                     logger.info(f"[SmartProxy] Attempt {attempt} on {node.key} cancelled by caller.")
                     break
                 if executor_queue_timeout:
                     logger.warning(
-                        f"[SmartProxy] Attempt {attempt} on {node.key} timed out waiting for a worker thread; skipping node quarantine."
+                        f"[SmartProxy] Attempt {attempt} on {node.key} timed out before getting a full connect window; skipping node quarantine."
                     )
                 elif failure_kind == UpstreamFailureKind.DESTINATION:
                     logger.warning(
@@ -1881,8 +2014,15 @@ class SmartProxyAddon:
                     logger.warning(
                         f"[SmartProxy] Attempt {attempt} could not connect to {node.key}. Quarantining globally..."
                     )
-                    if not pool.mark_global_failed(node, expected_generation=attempt_generation):
-                        logger.info(f"[SmartProxy] Ignored stale failure on {node.key} after a newer success.")
+                    if not pool.mark_global_failed(
+                        node,
+                        expected_generation=attempt_generation,
+                        connect_timeout=connect_timeout_failure,
+                        expected_failure_wave=attempt_global_failure_wave if connect_timeout_failure else None,
+                    ):
+                        logger.info(
+                            f"[SmartProxy] Ignored stale failure on {node.key} after a newer success or same-wave quarantine."
+                        )
                 allow_replay = (method in SAFE_METHODS) or (flow.request.headers.get("X-Allow-Mutation-Replay") == "1")
                 if not allow_replay:
                     logger.warning(
