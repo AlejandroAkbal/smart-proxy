@@ -422,7 +422,6 @@ class ProxyNode:
             connect_timeout
             and self.tier == PRIMARY_NODE_TIER
             and expected_failure_wave is not None
-            and previous_until > now
             and self.global_failure_wave != expected_failure_wave
         ):
             return False
@@ -939,18 +938,24 @@ def _probe_node(node: ProxyNode, target_url: str = "https://cp.cloudflare.com/ge
         import http.client
         import ssl
 
+        parsed = urllib.parse.urlsplit(target_url)
+        target_host = parsed.hostname or "cp.cloudflare.com"
+        target_port = parsed.port or 443
+        target_path = parsed.path or "/"
+        if parsed.query:
+            target_path += "?" + parsed.query
+        host_header = target_host if target_port == 443 else f"{target_host}:{target_port}"
+
         conn = http.client.HTTPConnection(node.host, node.port, timeout=timeout)
         tunnel_headers = {}
         if node.auth:
             encoded_auth = base64.b64encode(node.auth.encode()).decode()
             tunnel_headers["Proxy-Authorization"] = f"Basic {encoded_auth}"
-        conn.set_tunnel("cp.cloudflare.com:443", headers=tunnel_headers)
+        conn.set_tunnel(f"{target_host}:{target_port}", headers=tunnel_headers)
         conn.connect()
         context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        conn.sock = context.wrap_socket(conn.sock, server_hostname="cp.cloudflare.com")
-        conn.request("GET", "/generate_204", headers={"Host": "cp.cloudflare.com", "Connection": "close"})
+        conn.sock = context.wrap_socket(conn.sock, server_hostname=target_host)
+        conn.request("GET", target_path, headers={"Host": host_header, "Connection": "close"})
         resp = conn.getresponse()
         resp.read(512)
         duration_ms = (time.time() - t0) * 1000.0
@@ -1221,14 +1226,53 @@ _attempt_control_local = threading.local()
 class _AttemptControl:
     """Per-attempt cancellation and progress state shared between the event loop and worker thread."""
 
-    def __init__(self):
+    def __init__(self, loop: Optional[asyncio.AbstractEventLoop] = None):
         self.cancelled = threading.Event()
         self.started = threading.Event()
         self.proxy_connected = threading.Event()
+        self.tls_verified = threading.Event()
         self.entered_real_fetch = False
         self.connect_started_at: Optional[float] = None
+        self.worker_started_at: Optional[float] = None
+        self.effective_timeout: Optional[float] = None
+        self.truncated_by_budget = False
+        self.budget_exhausted_before_start = False
+        self._loop = loop
+        self._started_async = asyncio.Event() if loop is not None else None
         self._lock = threading.Lock()
         self._socks: set[socket.socket] = set()
+
+    def try_start(
+        self,
+        nominal_timeout: float,
+        global_deadline: Optional[float] = None,
+    ) -> Optional[float]:
+        with self._lock:
+            if self.cancelled.is_set():
+                return None
+            now = time.monotonic()
+            if global_deadline is None:
+                effective = nominal_timeout
+                truncated = False
+            else:
+                remaining = global_deadline - now
+                if remaining <= 0.05:
+                    self.budget_exhausted_before_start = True
+                    return None
+                effective = min(nominal_timeout, remaining)
+                truncated = remaining < nominal_timeout
+            self.worker_started_at = now
+            self.effective_timeout = effective
+            self.truncated_by_budget = truncated
+            self.started.set()
+        if self._loop is not None and self._started_async is not None:
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._started_async.set)
+        return effective
+
+    async def wait_started(self) -> None:
+        if self._started_async is not None:
+            await self._started_async.wait()
 
     def had_full_connect_timeout(self, required_timeout: float, now: Optional[float] = None) -> bool:
         if self.connect_started_at is None:
@@ -1251,8 +1295,8 @@ class _AttemptControl:
             self._socks.discard(sock)
 
     def cancel(self) -> None:
-        self.cancelled.set()
         with self._lock:
+            self.cancelled.set()
             socks = list(self._socks)
             self._socks.clear()
         for s in socks:
@@ -1267,16 +1311,17 @@ def _run_attempt_sync(
     node: ProxyNode,
     timeout: float,
     control: _AttemptControl,
+    global_deadline: Optional[float] = None,
 ) -> Optional[mitm_http.Response]:
-    if control.cancelled.is_set():
+    effective_timeout = control.try_start(timeout, global_deadline=global_deadline)
+    if effective_timeout is None:
         raise UpstreamFetchError(
             UpstreamFailureKind.CALLER_CANCELLED,
-            TimeoutError("Attempt cancelled before worker started"),
+            TimeoutError("Attempt cancelled or budget exhausted before worker started"),
         )
-    control.started.set()
     _attempt_control_local.current = control
     try:
-        return _fetch_upstream_sync(flow, node, timeout)
+        return _fetch_upstream_sync(flow, node, effective_timeout)
     finally:
         _attempt_control_local.current = None
 
@@ -1284,6 +1329,7 @@ def _run_attempt_sync(
 class UpstreamFailureKind(enum.Enum):
     PROXY_CONNECT = "proxy_connect"
     DESTINATION = "destination"
+    TLS_CERT_ERROR = "tls_cert_error"
     CALLER_CANCELLED = "caller_cancelled"
 
 
@@ -1438,10 +1484,10 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
             conn.set_tunnel(f"{target_host}:{target_port}", headers=tunnel_headers)
             conn.connect()
             context = ssl.create_default_context()
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
             conn.sock.settimeout(check_deadline())
             conn.sock = context.wrap_socket(conn.sock, server_hostname=target_host)
+            if attempt_control is not None:
+                attempt_control.tls_verified.set()
             if conn.sock:
                 register_sock(conn.sock)
         else:
@@ -1520,6 +1566,8 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
         kind = (
             UpstreamFailureKind.CALLER_CANCELLED
             if cancelled
+            else UpstreamFailureKind.TLS_CERT_ERROR
+            if isinstance(e, ssl.SSLCertVerificationError)
             else UpstreamFailureKind.PROXY_CONNECT
             if not proxy_connected or tunnel_auth_failure
             else UpstreamFailureKind.DESTINATION
@@ -1794,6 +1842,17 @@ class SmartProxyAddon:
         tried_keys: Set[str] = set()
         rate_waited = 0.0
         rate_wait_logged = 0.0
+        cert_failed_attempts: list[tuple[ProxyNode, int]] = []
+        last_cert_error: Optional[BaseException] = None
+        tls_verified_any = False
+
+        def quarantine_cert_failed_exits() -> None:
+            for bad_node, bad_gen in cert_failed_attempts:
+                logger.warning(
+                    f"[SmartProxy] Quarantining {bad_node.key} globally after TLS certificate verification failed while another exit verified {domain}."
+                )
+                pool.mark_global_failed(bad_node, expected_generation=bad_gen)
+            cert_failed_attempts.clear()
 
         while attempt < MAX_ATTEMPTS_PER_REQUEST:
             now = time.monotonic()
@@ -1890,22 +1949,69 @@ class SmartProxyAddon:
             )
 
             loop = asyncio.get_running_loop()
+            global_deadline = start_time + GLOBAL_REQUEST_TIMEOUT
             attempt_started = time.monotonic()
             failure_kind = UpstreamFailureKind.PROXY_CONNECT
             executor_queue_timeout = False
             connect_timeout_failure = False
-            attempt_control = _AttemptControl()
+            cert_error: Optional[BaseException] = None
+            attempt_control = _AttemptControl(loop=loop)
             pool.enter_in_flight(node)
             try:
-                resp = await asyncio.wait_for(
-                    loop.run_in_executor(
-                        _WORKER_EXECUTOR, _run_attempt_sync, flow, node, attempt_timeout, attempt_control
-                    ),
-                    timeout=attempt_timeout,
+                worker_future = loop.run_in_executor(
+                    _WORKER_EXECUTOR,
+                    _run_attempt_sync,
+                    flow,
+                    node,
+                    nominal_attempt_timeout,
+                    attempt_control,
+                    global_deadline,
                 )
+                # Phase 1: wait for a worker thread to start this attempt before starting the attempt clock.
+                queue_wait_limit = min(nominal_attempt_timeout, max(0.0, global_deadline - time.monotonic()))
+                start_wait_task = asyncio.create_task(attempt_control.wait_started())
+                try:
+                    await asyncio.wait(
+                        {start_wait_task, worker_future},
+                        timeout=queue_wait_limit,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not start_wait_task.done():
+                        start_wait_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await start_wait_task
+
+                if attempt_control.worker_started_at is not None:
+                    attempt_started = attempt_control.worker_started_at
+
+                if worker_future.done():
+                    resp = worker_future.result()
+                elif not attempt_control.started.is_set():
+                    attempt_control.cancel()
+                    worker_future.cancel()
+                    worker_future.add_done_callback(
+                        lambda f: f.exception() if not f.cancelled() else None
+                    )
+                    logger.warning(
+                        f"[SmartProxy] Attempt {attempt} on {node.key} timed out waiting in worker queue ({queue_wait_limit:.1f}s)"
+                    )
+                    executor_queue_timeout = True
+                    failure_kind = UpstreamFailureKind.DESTINATION
+                    resp = None
+                else:
+                    # Phase 2: worker started; enforce the attempt timeout from worker start time.
+                    assert attempt_control.worker_started_at is not None
+                    assert attempt_control.effective_timeout is not None
+                    remaining_exec = max(
+                        0.0,
+                        (attempt_control.worker_started_at + attempt_control.effective_timeout) - time.monotonic(),
+                    )
+                    resp = await asyncio.wait_for(worker_future, timeout=remaining_exec)
             except asyncio.TimeoutError:
                 attempt_control.cancel()
-                logger.warning(f"[SmartProxy] Attempt {attempt} on {node.key} hit asyncio timeout ({attempt_timeout:.1f}s)")
+                effective = attempt_control.effective_timeout or attempt_timeout
+                logger.warning(f"[SmartProxy] Attempt {attempt} on {node.key} hit asyncio timeout ({effective:.1f}s)")
                 if client_id and self.is_client_cancelled(client_id):
                     failure_kind = UpstreamFailureKind.CALLER_CANCELLED
                 elif not attempt_control.started.is_set():
@@ -1918,6 +2024,9 @@ class SmartProxyAddon:
                     else:
                         executor_queue_timeout = True
                         failure_kind = UpstreamFailureKind.DESTINATION
+                elif attempt_control.truncated_by_budget:
+                    executor_queue_timeout = True
+                    failure_kind = UpstreamFailureKind.DESTINATION
                 else:
                     failure_kind = UpstreamFailureKind.DESTINATION
                 resp = None
@@ -1925,14 +2034,26 @@ class SmartProxyAddon:
                 attempt_control.cancel()
                 raise
             except UpstreamFetchError as e:
-                failure_kind = e.kind
-                if failure_kind == UpstreamFailureKind.PROXY_CONNECT and isinstance(e.cause, TimeoutError):
-                    if attempt_control.entered_real_fetch and not attempt_control.had_full_connect_timeout(
-                        required_connect_timeout
+                if attempt_control.budget_exhausted_before_start:
+                    executor_queue_timeout = True
+                    failure_kind = UpstreamFailureKind.DESTINATION
+                else:
+                    failure_kind = e.kind
+                    if failure_kind == UpstreamFailureKind.TLS_CERT_ERROR:
+                        cert_error = e.cause
+                    elif failure_kind == UpstreamFailureKind.PROXY_CONNECT and isinstance(e.cause, TimeoutError):
+                        if attempt_control.entered_real_fetch and not attempt_control.had_full_connect_timeout(
+                            required_connect_timeout
+                        ):
+                            executor_queue_timeout = True
+                        else:
+                            connect_timeout_failure = True
+                    elif (
+                        failure_kind == UpstreamFailureKind.DESTINATION
+                        and isinstance(e.cause, TimeoutError)
+                        and attempt_control.truncated_by_budget
                     ):
                         executor_queue_timeout = True
-                    else:
-                        connect_timeout_failure = True
                 resp = None
             except Exception as e:
                 logger.warning(f"[SmartProxy] Attempt {attempt} on {node.key} failed: {e}")
@@ -1940,6 +2061,12 @@ class SmartProxyAddon:
                 resp = None
             finally:
                 pool.leave_in_flight(node)
+
+            if attempt_control.tls_verified.is_set() or (
+                resp is not None and flow.request.url.startswith("https://")
+            ):
+                tls_verified_any = True
+                quarantine_cert_failed_exits()
 
             if resp is not None:
                 resp_status = resp.status_code
@@ -1995,9 +2122,23 @@ class SmartProxyAddon:
                 if failure_kind == UpstreamFailureKind.CALLER_CANCELLED:
                     logger.info(f"[SmartProxy] Attempt {attempt} on {node.key} cancelled by caller.")
                     break
+                if failure_kind == UpstreamFailureKind.TLS_CERT_ERROR:
+                    last_cert_error = cert_error
+                    if tls_verified_any:
+                        logger.warning(
+                            f"[SmartProxy] Attempt {attempt} on {node.key} failed TLS certificate verification after another exit verified {domain}. Quarantining globally..."
+                        )
+                        pool.mark_global_failed(node, expected_generation=attempt_generation)
+                    else:
+                        logger.warning(
+                            f"[SmartProxy] Attempt {attempt} on {node.key} failed TLS certificate verification for {domain}; trying another exit."
+                        )
+                        cert_failed_attempts.append((node, attempt_generation))
+                    # TLS verification failed before any HTTP request bytes were sent, so switching exits is safe for any method.
+                    continue
                 if executor_queue_timeout:
                     logger.warning(
-                        f"[SmartProxy] Attempt {attempt} on {node.key} timed out before getting a full connect window; skipping node quarantine."
+                        f"[SmartProxy] Attempt {attempt} on {node.key} timed out before getting a full attempt window; skipping node quarantine."
                     )
                 elif failure_kind == UpstreamFailureKind.DESTINATION:
                     logger.warning(
@@ -2029,6 +2170,20 @@ class SmartProxyAddon:
                         f"[SmartProxy] Attempt {attempt} failed on unsafe method {method} - aborting further attempts."
                     )
                     break
+
+        if flow.response is None and cert_failed_attempts and not tls_verified_any:
+            logger.warning(
+                f"[SmartProxy] Upstream TLS certificate verification failed on every attempted exit for {domain}; "
+                "returning 502 without quarantining exits."
+            )
+            reason = getattr(last_cert_error, "verify_message", None) or str(last_cert_error or "certificate verify failed")
+            flow.response = mitm_http.Response.make(
+                502,
+                f"502 Bad Gateway - Smart Proxy: upstream TLS certificate verification failed ({reason})\n".encode(
+                    "utf-8", errors="replace"
+                ),
+                [(b"Content-Type", b"text/plain"), (b"Connection", b"close")],
+            )
 
         if attempt >= MAX_ATTEMPTS_PER_REQUEST and flow.response is None:
             logger.warning(

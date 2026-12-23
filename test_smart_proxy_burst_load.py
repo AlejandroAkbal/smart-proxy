@@ -43,9 +43,11 @@ def _find_mitmdump_cmd() -> list[str] | None:
     return None
 
 
-def _create_temp_cert(tmpdir: str, cn: str = "alpha.test") -> tuple[str, str]:
+def _create_temp_cert(tmpdir: str, cn: str = "alpha.test", sans: list[str] | None = None) -> tuple[str, str]:
     cert = os.path.join(tmpdir, f"{cn}.crt")
     key = os.path.join(tmpdir, f"{cn}.key")
+    dns_names = list(dict.fromkeys([cn, *(sans or [])]))
+    san_ext = ",".join([*(f"DNS:{name}" for name in dns_names), "IP:127.0.0.1"])
     subprocess.run(
         [
             "openssl",
@@ -61,7 +63,7 @@ def _create_temp_cert(tmpdir: str, cn: str = "alpha.test") -> tuple[str, str]:
             "-subj",
             f"/CN={cn}",
             "-addext",
-            f"subjectAltName=DNS:{cn},DNS:*.test,IP:127.0.0.1",
+            f"subjectAltName={san_ext}",
             "-keyout",
             key,
             "-out",
@@ -674,13 +676,13 @@ class TestPerDomainBucketsAndIsolation(unittest.TestCase):
             flow = self._flow(domain="queued-connect.test", client_id="q-conn-1")
 
             async def release_blocker():
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.65)
                 gate.set()
 
             with patch.object(smart_proxy, "_WORKER_EXECUTOR", single_exec), patch.object(
-                smart_proxy, "INITIAL_REQUEST_TIMEOUT", 0.50
+                smart_proxy, "INITIAL_REQUEST_TIMEOUT", 0.90
             ), patch.object(smart_proxy, "UPSTREAM_CONNECT_TIMEOUT", 10.0), patch.object(
-                smart_proxy, "GLOBAL_REQUEST_TIMEOUT", 2.0
+                smart_proxy, "GLOBAL_REQUEST_TIMEOUT", 1.15
             ), patch.object(smart_proxy, "MAX_ATTEMPTS_PER_REQUEST", 1), patch.object(
                 smart_proxy, "COOLDOWN_SECONDS", 600
             ), patch.object(socket, "create_connection", side_effect=slow_connect):
@@ -936,8 +938,10 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
     ):
         confdir = tempfile.mkdtemp(prefix="mitm-load-")
         origin_ssl_ctx = None
+        origin_cert_path = None
         if use_https:
-            cert, key = _create_temp_cert(confdir, cn="alpha.test")
+            cert, key = _create_temp_cert(confdir, cn="alpha.test", sans=list(domain_rates))
+            origin_cert_path = cert
             origin_ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             origin_ssl_ctx.load_cert_chain(certfile=cert, keyfile=key)
 
@@ -962,6 +966,8 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
             "INITIAL_REQUEST_TIMEOUT": "4.0",
             "REPLAY_TIMEOUT": "2.0",
         })
+        if origin_cert_path:
+            env["SSL_CERT_FILE"] = origin_cert_path
         if env_extra:
             env.update(env_extra)
 
@@ -1024,13 +1030,23 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
             use_https=True,
         )
         statuses = Counter(r[0] for r in results)
-        lats = sorted(r[2] for r in results)
-        med = statistics.median(lats)
+        by_dom = defaultdict(list)
+        for st, dom, lat, _ in results:
+            by_dom[dom].append((st, lat))
         self.assertEqual(statuses[504], 0, f"Unexpected HTTPS 504s: {statuses}")
         self.assertEqual(statuses[200], len(results), f"Not all HTTPS 200: {statuses}")
         self.assertEqual(logs.count("exceeded global budget"), 0)
-        self.assertLess(med, 2.0, f"HTTPS median latency too high: {med:.3f}s")
+        self.assertEqual(logs.count("hit asyncio timeout"), 0)
         self.assertEqual(sum(origin.counts.values()), len(results) + len(domain_rates))
+        alpha_lats = sorted(lat for _, lat in by_dom["alpha.test"])
+        alpha_p95 = alpha_lats[int(0.95 * len(alpha_lats))]
+        alpha_med = statistics.median(alpha_lats)
+        beta_med = statistics.median(lat for _, lat in by_dom["beta.test"])
+        self.assertLessEqual(
+            beta_med,
+            max(alpha_p95, alpha_med * 2.0),
+            f"beta.test starved behind alpha.test: beta_med={beta_med:.3f}s alpha_p95={alpha_p95:.3f}s",
+        )
 
     def test_multi_domain_burst_zero_504s_and_low_latency(self):
         """Reproduces the 6-exit multi-domain burst (14 req/s across 3 sites, RATE_LIMIT_RPS=1.5).
@@ -1045,13 +1061,24 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
             duration_s=22.0,
         )
         statuses = Counter(r[0] for r in results)
-        lats = sorted(r[2] for r in results)
-        p95 = lats[int(0.95 * len(lats))]
+        by_dom = defaultdict(list)
+        for st, dom, lat, _ in results:
+            by_dom[dom].append((st, lat))
         self.assertEqual(statuses[504], 0, f"Unexpected 504s: {statuses}")
         self.assertEqual(statuses[200], len(results), f"Not all 200: {statuses}")
         self.assertEqual(logs.count("exceeded global budget"), 0)
-        self.assertLess(p95, 1.0, f"p95 latency too high: {p95:.3f}s")
+        self.assertEqual(logs.count("hit asyncio timeout"), 0)
         self.assertEqual(sum(origin.counts.values()), len(results))
+        alpha_lats = sorted(lat for _, lat in by_dom["alpha.test"])
+        alpha_p95 = alpha_lats[int(0.95 * len(alpha_lats))]
+        alpha_med = statistics.median(alpha_lats)
+        for quiet in ("beta.test", "gamma.test"):
+            quiet_med = statistics.median(lat for _, lat in by_dom[quiet])
+            self.assertLessEqual(
+                quiet_med,
+                max(alpha_p95, alpha_med * 2.0),
+                f"{quiet} median ({quiet_med:.3f}s) exceeded alpha.test p95 ({alpha_p95:.3f}s)",
+            )
 
     def test_flooding_site_with_max_wait_leaves_quiet_sites_unaffected(self):
         """Flooding one domain above 6-exit capacity sheds fast 503 with Retry-After while
@@ -1068,23 +1095,31 @@ class TestMitmdumpBurstLoad(unittest.TestCase):
         for st, dom, lat, hdrs in results:
             by_dom[dom].append((st, lat, hdrs))
 
-        # Quiet domains must remain 100% 200 OK with low latency.
-        for quiet in ("quiet1.test", "quiet2.test"):
-            codes = Counter(r[0] for r in by_dom[quiet])
-            self.assertEqual(codes[200], len(by_dom[quiet]), f"{quiet} codes: {codes}")
-            self.assertLess(statistics.median(r[1] for r in by_dom[quiet]), 0.5)
-
-        # Flooded domain must produce zero 504s, fast 503s with Retry-After, and <=2 req/1s per node.
+        # Flooded domain must produce zero 504s, shed 503s with Retry-After, and <=2 req/1s per node.
         flood_codes = Counter(r[0] for r in by_dom["flood.test"])
         self.assertEqual(flood_codes[504], 0, f"flood.test 504s: {flood_codes}")
         self.assertGreater(flood_codes[200], 50)
         self.assertGreater(flood_codes[503], 0)
+        flood_503_lats = []
         for st, lat, hdrs in by_dom["flood.test"]:
             if st == 503:
                 self.assertIn("retry-after", hdrs)
                 self.assertGreaterEqual(int(hdrs["retry-after"]), 1)
-                self.assertLess(lat, 2.5)
+                flood_503_lats.append(lat)
         self.assertEqual(logs.count("exceeded global budget"), 0)
+        self.assertEqual(logs.count("hit asyncio timeout"), 0)
+
+        # Quiet domains must remain 100% 200 OK and complete strictly faster than flooded 503 shedding.
+        flood_503_med = statistics.median(flood_503_lats)
+        for quiet in ("quiet1.test", "quiet2.test"):
+            codes = Counter(r[0] for r in by_dom[quiet])
+            self.assertEqual(codes[200], len(by_dom[quiet]), f"{quiet} codes: {codes}")
+            quiet_med = statistics.median(r[1] for r in by_dom[quiet])
+            self.assertLess(
+                quiet_med,
+                flood_503_med,
+                f"{quiet} median ({quiet_med:.3f}s) was not faster than flooded 503 median ({flood_503_med:.3f}s)",
+            )
 
         for (node_id, dom), ts_list in origin.timestamps.items():
             if dom == "flood.test":

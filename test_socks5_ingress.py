@@ -260,6 +260,7 @@ class Socks5IngressWireTests(unittest.TestCase):
                 "-v", f"{cls.tempdir}:/ca",
                 "-e", f"PROXY_AUTH={AUTH}",
                 "-e", f"UPSTREAM_PROXIES=http://host.docker.internal:{UPSTREAM_PORT}",
+                "-e", "SSL_CERT_FILE=/ca/origin.crt",
                 IMAGE,
             ],
             check=True,
