@@ -995,36 +995,26 @@ def _parse_yaml_proxies(raw_text: str, tier: int = ADAPTER_NODE_TIER) -> List[Pr
     return nodes
 
 
-def _probe_node(node: ProxyNode, target_url: str = "https://cp.cloudflare.com/generate_204", timeout: float = 1.2) -> Optional[ProxyNode]:
+def _probe_node(node: ProxyNode, target_url: str = "https://www.gstatic.com/generate_204", timeout: float = 1.2) -> Optional[ProxyNode]:
     """Fast pre-flight probe testing real HTTPS CONNECT tunnel within 1.2s."""
     t0 = time.time()
     conn = None
     try:
         import http.client
-        import ssl
 
         parsed = urllib.parse.urlsplit(target_url)
-        target_host = parsed.hostname or "cp.cloudflare.com"
-        target_port = parsed.port or 443
-        target_path = parsed.path or "/"
-        if parsed.query:
-            target_path += "?" + parsed.query
-        host_header = target_host if target_port == 443 else f"{target_host}:{target_port}"
-
-        conn = http.client.HTTPConnection(node.host, node.port, timeout=timeout)
+        # HTTPSConnection checks the certificate and writes Host where stock clients do.
+        # A hand-set Host header lands after Accept-Encoding, which robot checks reject.
+        conn = http.client.HTTPSConnection(node.host, node.port, timeout=timeout)
         tunnel_headers = {}
         if node.auth:
             encoded_auth = base64.b64encode(node.auth.encode()).decode()
             tunnel_headers["Proxy-Authorization"] = f"Basic {encoded_auth}"
-        conn.set_tunnel(f"{target_host}:{target_port}", headers=tunnel_headers)
-        conn.connect()
-        context = ssl.create_default_context()
-        conn.sock = context.wrap_socket(conn.sock, server_hostname=target_host)
-        conn.request("GET", target_path, headers={"Host": host_header, "Connection": "close"})
+        conn.set_tunnel(parsed.netloc, headers=tunnel_headers)
+        conn.request("GET", parsed.path, headers={"Connection": "close"})
         resp = conn.getresponse()
-        resp.read(512)
         duration_ms = (time.time() - t0) * 1000.0
-        if resp.status in (200, 204):
+        if resp.status == 204:
             node.ema_latency_ms = duration_ms
             return node
     except Exception:
