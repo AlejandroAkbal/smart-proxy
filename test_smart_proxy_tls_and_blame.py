@@ -137,7 +137,7 @@ def _create_ca_and_leaf_certs(tmpdir: str) -> dict[str, tuple[str, str]]:
             "-subj",
             "/CN=good.test",
             "-addext",
-            "subjectAltName=DNS:good.test,DNS:cp.cloudflare.com,DNS:badcert.test",
+            "subjectAltName=DNS:good.test,DNS:www.gstatic.com,DNS:badcert.test",
             "-keyout",
             untrusted_key,
             "-out",
@@ -148,7 +148,7 @@ def _create_ca_and_leaf_certs(tmpdir: str) -> dict[str, tuple[str, str]]:
     return {
         "ca": (ca_cert, ca_key),
         "good": sign_leaf("good", "good.test"),
-        "probe": sign_leaf("probe", "cp.cloudflare.com"),
+        "probe": sign_leaf("probe", "www.gstatic.com"),
         "wrong_host": sign_leaf("wrong_host", "wrong.test"),
         "untrusted": (untrusted_cert, untrusted_key),
     }
@@ -174,6 +174,7 @@ class _FakeConnectTLSExit:
         self.response_delay_s = response_delay_s
         self.connects = 0
         self.http_requests = 0
+        self.received: list[bytes] = []
         self._stop = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -197,6 +198,9 @@ class _FakeConnectTLSExit:
     def _select_ssl_context(self) -> ssl.SSLContext:
         return self.ssl_context
 
+    def _respond(self, http_req: bytes) -> bytes:
+        return self.response_bytes
+
     def _handle_client(self, client: socket.socket) -> None:
         try:
             client.settimeout(5.0)
@@ -207,6 +211,7 @@ class _FakeConnectTLSExit:
                     return
                 req += chunk
             self.connects += 1
+            self.received.append(req)
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             with self._select_ssl_context().wrap_socket(client, server_side=True) as tls_sock:
                 tls_sock.settimeout(5.0)
@@ -217,9 +222,10 @@ class _FakeConnectTLSExit:
                         return
                     http_req += chunk
                 self.http_requests += 1
+                self.received.append(http_req)
                 if self.response_delay_s > 0:
                     time.sleep(self.response_delay_s)
-                tls_sock.sendall(self.response_bytes)
+                tls_sock.sendall(self._respond(http_req))
         except OSError:
             pass
         finally:
@@ -231,6 +237,20 @@ class _FakeConnectTLSExit:
         with contextlib.suppress(OSError):
             self.sock.close()
         self._thread.join(timeout=2)
+
+
+def _response(status_line: str, body: bytes = b"", extra: str = "") -> bytes:
+    head = f"HTTP/1.1 {status_line}\r\n{extra}Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+    return head.encode("ascii") + body
+
+
+class _HeaderOrderCheckingExit(_FakeConnectTLSExit):
+    """Shows a robot check unless Host is the first header, where stock clients put it."""
+
+    def _respond(self, http_req: bytes) -> bytes:
+        if http_req.split(b"\r\n")[1].lower().startswith(b"host:"):
+            return self.response_bytes
+        return _response("403 Forbidden", b"<title>Just a moment...</title>")
 
 
 class _FakePlainHTTPExit:
@@ -356,6 +376,63 @@ class TestUpstreamTLSVerification(unittest.TestCase):
                 n_valid,
                 "probe rejected an exit presenting a valid trusted certificate",
             )
+
+    def _start_exit(self, response: bytes, cls=_FakeConnectTLSExit, **kwargs):
+        exit_ = cls(_make_server_ssl_context(self.certs["probe"]), response, **kwargs)
+        self.addCleanup(exit_.close)
+        return exit_
+
+    def _probe(self, exit_, auth=None, timeout=2.0):
+        node = smart_proxy.ProxyNode("http", "127.0.0.1", exit_.port, auth=auth)
+        with patch.dict(os.environ, {"SSL_CERT_FILE": self.certs["ca"][0]}):
+            return node, smart_proxy._probe_node(node, timeout=timeout)
+
+    def test_probe_is_not_mistaken_for_a_robot(self):
+        for auth in (None, "user:secret"):
+            with self.subTest(auth=auth):
+                exit_ = self._start_exit(_response("204 No Content"), cls=_HeaderOrderCheckingExit)
+                node, result = self._probe(exit_, auth=auth)
+                self.assertIs(result, node)
+                self.assertEqual(
+                    b"Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=" in exit_.received[0], bool(auth)
+                )
+
+    def test_probe_rejects_anything_but_the_expected_page(self):
+        cases = {
+            "robot check": _response("403 Forbidden", b"<title>Just a moment...</title>"),
+            "login page": _response("200 OK", b"<form>Sign in</form>"),
+            "redirect": _response("302 Found", extra="Location: https://login.test/\r\n"),
+            "wrong status": _response("503 Service Unavailable"),
+        }
+        for name, response in cases.items():
+            with self.subTest(name):
+                exit_ = self._start_exit(response)
+                self.assertIsNone(self._probe(exit_)[1])
+                self.assertEqual(exit_.http_requests, 1, "rejected before the page was asked for")
+
+    def test_probe_rejects_an_exit_that_does_not_answer_in_time(self):
+        exit_ = self._start_exit(_response("204 No Content"), response_delay_s=1.0)
+        self.assertIsNone(self._probe(exit_, timeout=0.3)[1])
+
+    def test_normal_request_bytes_sent_upstream(self):
+        exit_ = _FakeConnectTLSExit(_make_server_ssl_context(self.certs["good"]), _response("200 OK", b"ok"))
+        self.addCleanup(exit_.close)
+        node = smart_proxy.ProxyNode("http", "127.0.0.1", exit_.port, auth="user:secret")
+        flow = _make_flow("https://good.test/page?q=1")
+        flow.request.headers = {"User-Agent": "test-client", "Host": "good.test"}
+
+        with patch.dict(os.environ, {"SSL_CERT_FILE": self.certs["ca"][0]}):
+            self.assertEqual(smart_proxy._fetch_upstream_sync(flow, node, 5.0).status_code, 200)
+
+        self.assertEqual(
+            exit_.received,
+            [
+                b"CONNECT good.test:443 HTTP/1.0\r\nProxy-Authorization: Basic dXNlcjpzZWNyZXQ=\r\n"
+                b"Host: good.test:443\r\n\r\n",
+                b"GET /page?q=1 HTTP/1.1\r\nAccept-Encoding: identity\r\nUser-Agent: test-client\r\n"
+                b"Host: good.test\r\nConnection: close\r\n\r\n",
+            ],
+        )
 
     def test_item2_rogue_exit_wrong_cert_fails_over_and_blames_rogue_on_normal_and_retry(self):
         """Item 2: Rogue exit cert failure counts against that exit and fails over to an honest exit."""

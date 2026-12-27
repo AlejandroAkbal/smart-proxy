@@ -28,7 +28,8 @@ This document preserves the comprehensive design decisions, protocol quirks, ups
 
 ### 2.2 Real HTTPS CONNECT Pre-Flight Probing
 - **Pitfall**: Probing candidate proxies with plain HTTP requests (e.g., `http://cp.cloudflare.com/generate_204`) gives false positives. Many public proxies allow plain HTTP tunneling but fail or block HTTPS `CONNECT` tunnels on port 443.
-- **Solution**: Pre-flight health checks probe real HTTPS CONNECT tunnels via `https://1.1.1.1/cdn-cgi/trace`. Only proxies that successfully complete the TLS handshake over the tunnel are added to the active pool.
+- **Pitfall**: Some test pages answer proxied requests with a robot check (403), and a hand-set `Host` header in `http.client` moves `Host` behind `Accept-Encoding`, an order that robot checks can reject. Let `HTTPSConnection` write the header, and accept only the expected `204`.
+- **Solution**: Pre-flight health checks probe real HTTPS CONNECT tunnels via `https://www.gstatic.com/generate_204`. Only proxies that successfully complete the TLS handshake over the tunnel are added to the active pool.
 
 ### 2.3 Per-Destination Sticky Tracking & Domain-Scoped Cooldowns
 - **Problem**: In a shared global pool, if domain A (e.g., `e621.net`) rate-limits an exit IP (HTTP 429), rotating the global proxy would prematurely evict healthy sessions for domain B (e.g., `gelbooru.com` or `danbooru.donmai.us`).
@@ -228,7 +229,7 @@ A frequent architectural question is whether `smart_proxy.py` "reinvents the whe
 
 ### 9.3 Why Not Chained Mitmproxy (L7) + Mihomo (L4)?
 Attempting to split the stack (`Client -> Mitmproxy -> Mihomo -> Target`) re-introduces domain-blindness:
-- Cloudflare bans are **per-domain**: An IP can be healthy for generic connectivity tests (`cp.cloudflare.com`) while being hard-blocked on `e621.net`.
+- Cloudflare bans are **per-domain**: An IP can be healthy for generic connectivity tests (`www.gstatic.com`) while being hard-blocked on `e621.net`.
 - Mitmproxy cannot signal to Mihomo over the local TCP hop which specific upstream node should be quarantined for a single domain.
 - Mihomo and MetaCubeXD were formally disabled (`profiles: [disabled]`), preserving `worldpool-adapter` as a lightweight feed source and `smart_proxy.py` as the unified L7 router.
 

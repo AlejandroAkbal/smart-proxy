@@ -17,7 +17,7 @@ print("after 403  ema=%.1f global_cd_until=%.1f host_cd(paheal)=%.1f" % (
 print("  is_available_for(paheal) ->", n.is_available_for("rule34.paheal.net", time.time()))
 print("  is_available_for(e621)   ->", n.is_available_for("e621.net", time.time()))
 
-# simulate the next scheduled refresh: the probe only tests cp.cloudflare.com/generate_204,
+# simulate the next scheduled refresh: the probe only tests www.gstatic.com/generate_204,
 # which still answers 204 -> node comes back "healthy" with a low probe latency
 probe_result = ProxyNode(scheme="http", host="10.0.0.9", port=1080)
 probe_result.ema_latency_ms = 25.0          # what _probe_node would set
