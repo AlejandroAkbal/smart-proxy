@@ -35,10 +35,17 @@ from mitmproxy.proxy.layers import modes
 
 logger = logging.getLogger("smart_proxy")
 
-# A login before "@": in a URL, a CONNECT target or "user:password@host".
+# A login before "@": in a URL, a CONNECT target or "user:password@host". A password may hold "/",
+# except right after a "/", where "name:…@" is a part of a path.
 _LOGIN_RE = re.compile(
-    r"""(?:(?<=://)|(?<=CONNECT ))[^\s/?#]*@|(?<![^\s/'"=(<])[^\s/'"=(<:]*:[^\s/?#]*@""", re.ASCII
+    r"""(?:(?<=://)|(?<=CONNECT )|(?<=//)(?<![^\s'"=(<]//))(?:[^\s/?#:]*:[^\s?#]*@|[^\s/?#]*@)"""
+    r"""|(?<![^\s'"=(<])[^\s/'"=(<:]*:(?!//)[^\s?#]*@"""
+    r"""|(?<=/)[^\s/'"=(<:]*:[^\s/?#]*@""",
+    re.ASCII,
 )
+# Only a run that ends in "@" is searched for a login. Without one, the search would run to the end
+# of the word from every "=" or "(", and a long path would stall the proxy.
+_AT_RUN_RE = re.compile(r"(?<![^\s?#])(?:CONNECT )?[^\s?#]*@", re.ASCII)
 # The query or fragment of a URL, a path or a redirect header, up to the end of that word.
 # Quotes and brackets are legal inside a value, so only trailing ones are kept.
 _QUERY_RE = re.compile(
@@ -46,25 +53,48 @@ _QUERY_RE = re.compile(
     r"""[?#]\S*?(?=(?:['">)\]}.,:;]|\x1b\[[\d;]*m){0,8}(?!\S))""",
     re.ASCII,
 )
-# Input quoted by an error: mitmproxy's rejected bytes and http.client's InvalidURL.
-# It can hold spaces and broken logins, so the word-based rules above are not enough.
+# Raw input quoted in a message: any bytes literal, and the path in http.client's InvalidURL.
+# It can hold headers, passwords or payload, so only what is known to be safe is kept.
+# A "b" after "/", "-" or the same quote is ordinary text. In a repr inside a repr ("b\'") the end
+# of the literal cannot be told for sure, so everything after it is dropped.
 _QUOTED_INPUT_RE = re.compile(
-    r"""((?:: b|control characters\. )['"](?:[A-Z]+ )?)(.*)""", re.DOTALL
+    r"""((?<![\w/-])b(?=\\|(?<!'b)'|(?<!"b)")|control characters\. )"""
+    r"""(?:(\\+['"])(?s:.*)|(['"])((?:(?!\3)(?:\\.|[^\\]))*+)(\3|$))"""
+)
+# The one safe shape: a complete HTTP request line, inside the quotes of a repr.
+_REQUEST_LINE_RE = re.compile(r"([A-Z]+) ([^\s\\]+) HTTP/\d(?:\.\d)?(?=\\[rn]|$)")
+# Raw input that mitmproxy and h2 quote as hex.
+_HEX_INPUT_RE = re.compile(
+    r"(?:(?<=additional_data:)|(?<=not enough data: ')|(?<=ClientHello: ))[0-9a-f]{8,}"
+    r"|(?<=\()(?:[0-9a-f]{2}){8,}(?=\))"
 )
 
 
 def _redact_quoted_input(match: re.Match) -> str:
-    head, rest = match.groups()
-    target, *query = re.split(r"[?#]", rest, maxsplit=1)
-    if query and "@" in query[0]:
-        return head  # the "?" may be inside a password, so the target is not safe either
-    return head + re.sub(r"^([\w+.-]+://)?.*@", r"\1", target, flags=re.DOTALL)
+    prefix, nested_quote, quote, quoted, end = match.groups()
+    if nested_quote:
+        return f"{prefix}{nested_quote}..."
+    kept = ""
+    if request_line := _REQUEST_LINE_RE.match(quoted):
+        method, target = request_line.groups()
+        address, *query = re.split(r"[?#]", target, maxsplit=1)
+        if not re.match(r"/(?!/)", address):  # anything but a path can hold a login
+            if query and "@" in query[0]:
+                address = ""  # the "?" may be inside a password, so the address is not safe either
+            address = re.sub(r"^((?:[\w+.-]+:)?//)?.*@", r"\1", address)
+        kept = f"{method} {address} "
+    return f"{prefix}{quote}{kept}...{end}"
+
+
+def _without_query(url: str) -> str:
+    # Cut before logging: HTTP/2 allows spaces in a path, which _redact reads as the end.
+    return re.split(r"[?#]", url, maxsplit=1)[0]
 
 
 def _redact(text: str) -> str:
     """The one place that prepares addresses for the log."""
-    text = _QUOTED_INPUT_RE.sub(_redact_quoted_input, text)
-    return _QUERY_RE.sub(r"\1", _LOGIN_RE.sub("", text))
+    text = _HEX_INPUT_RE.sub("...", _QUOTED_INPUT_RE.sub(_redact_quoted_input, text))
+    return _QUERY_RE.sub(r"\1", _AT_RUN_RE.sub(lambda run: _LOGIN_RE.sub("", run[0]), text))
 
 
 _make_log_record = logging.getLogRecordFactory()
@@ -2029,8 +2059,7 @@ class SmartProxyAddon:
             required_connect_timeout = min(UPSTREAM_CONNECT_TIMEOUT, nominal_attempt_timeout)
 
             logger.info(
-                # Cut here too: HTTP/2 allows spaces in a path, which _redact reads as the end.
-                f"[SmartProxy] Attempt {attempt} for {method} {flow.request.url.partition('?')[0]} via {node.key} "
+                f"[SmartProxy] Attempt {attempt} for {method} {_without_query(flow.request.url)} via {node.key} "
                 f"(timeout {attempt_timeout:.1f}s, budget left {remaining_budget:.1f}s)"
             )
 
@@ -2297,7 +2326,7 @@ class SmartProxyAddon:
     async def response(self, flow: mitm_http.HTTPFlow) -> None:
         # The upstream exchange is over, and the dumper runs after this hook. At high
         # flow_detail it lists query values one by one, which _redact cannot recognise.
-        flow.request.path = flow.request.path.partition("?")[0]
+        flow.request.path = _without_query(flow.request.path)
 
     async def error(self, flow: mitm_http.HTTPFlow) -> None:
         await self.response(flow)
