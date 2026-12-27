@@ -128,10 +128,9 @@ class _RedactedStream:
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-CHALLENGE_RE = re.compile(
-    rb"captcha|cf-chl|challenge-platform|unusual traffic|temporarily blocked|just a moment|security check|cloudflare-static|turnstile",
-    re.I,
-)
+# Words of a robot-check page. Normal pages load captcha widgets and write about them, so widget
+# and script names do not belong here.
+CHALLENGE_RE = re.compile(rb"cf-chl|unusual traffic|temporarily blocked|just a moment", re.I)
 RETRY_STATUSES = {403, 429, 502, 503, 504}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
@@ -1677,6 +1676,11 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
                 pass
 
 
+def _is_challenge(resp: mitm_http.Response, resp_sample: bytes) -> bool:
+    # Cloudflare marks every challenge page with this header, whatever the status.
+    return resp.headers.get("cf-mitigated") == "challenge" or bool(CHALLENGE_RE.search(resp_sample))
+
+
 def _record_blocked_status(
     node: ProxyNode,
     domain: str,
@@ -1686,7 +1690,7 @@ def _record_blocked_status(
     expected_failure_wave: Optional[int] = None,
     expected_rate_limit_wave: Optional[int] = None,
 ):
-    is_challenge = bool(CHALLENGE_RE.search(resp_sample))
+    is_challenge = _is_challenge(resp, resp_sample)
     headers = resp.headers if resp.headers else {}
     retry_after_raw = headers.get("retry-after") or headers.get("Retry-After")
     if not is_challenge and (resp.status_code == 429 or (resp.status_code == 503 and retry_after_raw)):
@@ -2188,7 +2192,7 @@ class SmartProxyAddon:
                 # raw_content: .content would decode without a size limit and raise on a damaged body.
                 resp_body = resp.raw_content or b""
                 resp_sample = _extract_sample_body(resp_body, resp.headers.get("content-encoding"))
-                resp_blocked = (resp_status in RETRY_STATUSES) or bool(CHALLENGE_RE.search(resp_sample))
+                resp_blocked = resp_status in RETRY_STATUSES or _is_challenge(resp, resp_sample)
 
                 allow_replay = (method in SAFE_METHODS) or (flow.request.headers.get("X-Allow-Mutation-Replay") == "1")
 

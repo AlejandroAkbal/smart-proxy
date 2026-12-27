@@ -29,6 +29,7 @@ This document preserves the comprehensive design decisions, protocol quirks, ups
 ### 2.2 Real HTTPS CONNECT Pre-Flight Probing
 - **Pitfall**: Probing candidate proxies with plain HTTP requests (e.g., `http://cp.cloudflare.com/generate_204`) gives false positives. Many public proxies allow plain HTTP tunneling but fail or block HTTPS `CONNECT` tunnels on port 443.
 - **Pitfall**: Some test pages answer proxied requests with a robot check (403), and a hand-set `Host` header in `http.client` moves `Host` behind `Accept-Encoding`, an order that robot checks can reject. Let `HTTPSConnection` write the header, and accept only the expected `204`.
+- **Pitfall**: A widget or script name in a page (`turnstile`, `captcha`, `challenge-platform`) does not show a block: normal pages load them. Read the `cf-mitigated: challenge` header and the words of a robot-check page.
 - **Solution**: Pre-flight health checks probe real HTTPS CONNECT tunnels via `https://www.gstatic.com/generate_204`. Only proxies that successfully complete the TLS handshake over the tunnel are added to the active pool.
 
 ### 2.3 Per-Destination Sticky Tracking & Domain-Scoped Cooldowns
