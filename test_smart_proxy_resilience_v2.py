@@ -44,6 +44,7 @@ except ImportError:
         def __init__(self, status_code=200, content=b"", headers=None):
             self.status_code = status_code
             self.content = content
+            self.raw_content = content
             h_dict = {}
             if isinstance(headers, list):
                 for k, v in headers:
@@ -285,7 +286,7 @@ class TestResilienceAndFraming(unittest.TestCase):
 
         def mock_fetch(f, node, timeout):
             attempts.append(node.key)
-            resp = MagicMock(status_code=503, content=b'503 Service Unavailable', headers={'content-type': 'text/plain'})
+            resp = MagicMock(status_code=503, raw_content=b'503 Service Unavailable', headers={'content-type': 'text/plain'})
             return resp
 
         smart_proxy._fetch_upstream_sync = mock_fetch
@@ -461,7 +462,7 @@ class TestRetryAfterAndRateLimiting(unittest.TestCase):
         flow.client_conn = MagicMock(connected=True, id='c_err')
 
         orig_fetch = smart_proxy._fetch_upstream_sync
-        smart_proxy._fetch_upstream_sync = lambda f, n, to: MagicMock(status_code=500, content=b'Server Error', headers={})
+        smart_proxy._fetch_upstream_sync = lambda f, n, to: MagicMock(status_code=500, raw_content=b'Server Error', headers={})
         try:
             asyncio.run(addon.request(flow))
         finally:
@@ -479,7 +480,7 @@ class TestRetryAfterAndRateLimiting(unittest.TestCase):
         flow2.response = None
         flow2.client_conn = MagicMock(connected=True, id='c_ok')
 
-        smart_proxy._fetch_upstream_sync = lambda f, n, to: MagicMock(status_code=200, content=b'[]', headers={})
+        smart_proxy._fetch_upstream_sync = lambda f, n, to: MagicMock(status_code=200, raw_content=b'[]', headers={})
         try:
             asyncio.run(addon.request(flow2))
         finally:
@@ -536,8 +537,8 @@ class TestRetryAfterAndRateLimiting(unittest.TestCase):
         def mock_fetch(f, node, timeout):
             attempts.append(node.key)
             if node.key == n1.key:
-                return MagicMock(status_code=429, content=b'Too Many Requests', headers={'retry-after': '5'})
-            return MagicMock(status_code=200, content=b'[]', headers={'content-type': 'application/json'})
+                return MagicMock(status_code=429, raw_content=b'Too Many Requests', headers={'retry-after': '5'})
+            return MagicMock(status_code=200, raw_content=b'[]', headers={'content-type': 'application/json'})
 
         smart_proxy._fetch_upstream_sync = mock_fetch
         try:

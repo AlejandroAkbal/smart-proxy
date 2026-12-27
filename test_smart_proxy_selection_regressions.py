@@ -22,6 +22,7 @@ except ImportError:
         def __init__(self, status_code=200, content=b"", headers=None):
             self.status_code = status_code
             self.content = content
+            self.raw_content = content
             # mitmproxy accepts headers as a list of byte pairs or a mapping;
             # normalise to a mapping so production code can call .get() either way.
             h_dict = {}
@@ -96,9 +97,9 @@ class TestSelectionRegressions(unittest.TestCase):
         def fetch(_flow, node, _timeout):
             if node.key == first.key:
                 clock.advance(0.060)
-                return MagicMock(status_code=503, content=b"unavailable", headers={})
+                return MagicMock(status_code=503, raw_content=b"unavailable", headers={})
             clock.advance(0.005)
-            return MagicMock(status_code=200, content=b"ok", headers={})
+            return MagicMock(status_code=200, raw_content=b"ok", headers={})
 
         original_record_latency = smart_proxy.pool.record_latency
 

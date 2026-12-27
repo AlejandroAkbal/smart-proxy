@@ -1,7 +1,9 @@
 FROM mitmproxy/mitmproxy:latest
 
 WORKDIR /app
-COPY smart_proxy.py /app/smart_proxy.py
+COPY smart_proxy.py selftest.py /app/
+# A broken image fails here and never replaces the running one.
+RUN ["python3", "/app/selftest.py"]
 
 EXPOSE 8080 1080
 

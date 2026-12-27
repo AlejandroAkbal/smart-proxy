@@ -17,8 +17,11 @@ import time
 import urllib.parse
 import urllib.request
 import zlib
+from compression import zstd
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, Set, Union
+
+import brotli
 
 # Reasonable default timeout on socket operations for slow booru backends
 socket.setdefaulttimeout(15.0)
@@ -1176,7 +1179,6 @@ def _decompress_body_safe(
             return content, False
 
         elif enc in ("br", "brotli"):
-            import brotli
             d = brotli.Decompressor()
             chunks = []
             total = 0
@@ -1193,18 +1195,13 @@ def _decompress_body_safe(
             return b"".join(chunks), True
 
         elif enc in ("zstd", "zstandard"):
-            import zstandard
-            dctx = zstandard.ZstdDecompressor()
-            reader = dctx.read_to_iter(io.BytesIO(content), read_size=16384)
-            chunks = []
-            total = 0
-            for chunk in reader:
-                chunks.append(chunk)
-                total += len(chunk)
-                if total > max_bytes:
-                    logger.warning(f"[SmartProxy] Zstd bomb protection triggered (> {max_bytes} bytes)")
-                    return content, False
-            return b"".join(chunks), True
+            # ZstdFile reads every frame and raises on a truncated stream.
+            with zstd.ZstdFile(io.BytesIO(content)) as stream:
+                decomp = stream.read(max_bytes + 1)
+            if len(decomp) > max_bytes:
+                logger.warning(f"[SmartProxy] Zstd bomb protection triggered (> {max_bytes} bytes)")
+                return content, False
+            return decomp, True
     except Exception as e:
         logger.warning(f"[SmartProxy] Decompression failed for encoding '{enc}': {e}")
         return content, False
@@ -1614,10 +1611,15 @@ def _fetch_upstream_sync(flow: mitm_http.HTTPFlow, node: ProxyNode, timeout: flo
             for k, v in resp.getheaders()
             if k.lower() not in drop_headers
         ]
-        res = mitm_http.Response.make(resp.status, content, resp_headers)
+        res = mitm_http.Response.make(resp.status, b"", resp_headers)
         # RFC 9110 §9.3.2: preserve original representation Content-Length for HEAD and empty statuses
-        if (is_head or is_empty_status) and orig_clen is not None:
-            res.headers["content-length"] = orig_clen
+        if is_head or is_empty_status:
+            if orig_clen is not None:
+                res.headers["content-length"] = orig_clen
+        else:
+            # Not Response.make(content): that compresses again when Content-Encoding is kept.
+            res.raw_content = content
+            res.headers["content-length"] = str(len(content))
         return res
     except UpstreamFetchError:
         raise
@@ -2164,7 +2166,8 @@ class SmartProxyAddon:
 
             if resp is not None:
                 resp_status = resp.status_code
-                resp_body = resp.content or b""
+                # raw_content: .content would decode without a size limit and raise on a damaged body.
+                resp_body = resp.raw_content or b""
                 resp_sample = _extract_sample_body(resp_body, resp.headers.get("content-encoding"))
                 resp_blocked = (resp_status in RETRY_STATUSES) or bool(CHALLENGE_RE.search(resp_sample))
 
