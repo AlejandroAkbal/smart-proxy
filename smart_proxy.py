@@ -31,6 +31,68 @@ from mitmproxy.proxy import commands, events, layer, mode_specs
 from mitmproxy.proxy.layers import modes
 
 logger = logging.getLogger("smart_proxy")
+
+# A login before "@": in a URL, a CONNECT target or "user:password@host".
+_LOGIN_RE = re.compile(
+    r"""(?:(?<=://)|(?<=CONNECT ))[^\s/?#]*@|(?<![^\s/'"=(<])[^\s/'"=(<:]*:[^\s/?#]*@""", re.ASCII
+)
+# The query or fragment of a URL, a path or a redirect header, up to the end of that word.
+# Quotes and brackets are legal inside a value, so only trailing ones are kept.
+_QUERY_RE = re.compile(
+    r"""((?:(?<!\S)(?>[^\s?#]*?(?:://|(?<![\w.%~-])/))|(?i:location|referer)(?:\x1b\[0m)?: )[^\s?#]*+)"""
+    r"""[?#]\S*?(?=(?:['">)\]}.,:;]|\x1b\[[\d;]*m){0,8}(?!\S))""",
+    re.ASCII,
+)
+# Input quoted by an error: mitmproxy's rejected bytes and http.client's InvalidURL.
+# It can hold spaces and broken logins, so the word-based rules above are not enough.
+_QUOTED_INPUT_RE = re.compile(
+    r"""((?:: b|control characters\. )['"](?:[A-Z]+ )?)(.*)""", re.DOTALL
+)
+
+
+def _redact_quoted_input(match: re.Match) -> str:
+    head, rest = match.groups()
+    target, *query = re.split(r"[?#]", rest, maxsplit=1)
+    if query and "@" in query[0]:
+        return head  # the "?" may be inside a password, so the target is not safe either
+    return head + re.sub(r"^([\w+.-]+://)?.*@", r"\1", target, flags=re.DOTALL)
+
+
+def _redact(text: str) -> str:
+    """The one place that prepares addresses for the log."""
+    text = _QUOTED_INPUT_RE.sub(_redact_quoted_input, text)
+    return _QUERY_RE.sub(r"\1", _LOGIN_RE.sub("", text))
+
+
+_make_log_record = logging.getLogRecordFactory()
+
+
+def _make_redacted_log_record(*args, **kwargs) -> logging.LogRecord:
+    # Covers every logger: ours, mitmproxy's and the libraries', tracebacks included.
+    record = _make_log_record(*args, **kwargs)
+    text = record.getMessage()
+    if record.exc_info:
+        text += "\n" + logging.Formatter().formatException(record.exc_info)
+    record.msg, record.args, record.exc_info = _redact(text), None, None
+    return record
+
+
+logging.setLogRecordFactory(_make_redacted_log_record)
+
+
+class _RedactedStream:
+    """For mitmproxy's flow dumper, which prints without going through logging."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        return self._stream.write(_redact(text))
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 CHALLENGE_RE = re.compile(
@@ -1717,6 +1779,10 @@ class SmartProxyAddon:
             ctx.options.proxyauth = PROXY_AUTH
 
     def running(self) -> None:
+        master = getattr(ctx, "master", None)
+        dumper = master.addons.get("dumper") if master else None
+        if dumper:
+            dumper.outfp = _RedactedStream(dumper.outfp)
         _refresh_from_sources()
         t = threading.Thread(target=_background_updater, daemon=True)
         t.start()
@@ -1971,7 +2037,8 @@ class SmartProxyAddon:
             required_connect_timeout = min(UPSTREAM_CONNECT_TIMEOUT, nominal_attempt_timeout)
 
             logger.info(
-                f"[SmartProxy] Attempt {attempt} for {method} {flow.request.url} via {node.key} "
+                # Cut here too: HTTP/2 allows spaces in a path, which _redact reads as the end.
+                f"[SmartProxy] Attempt {attempt} for {method} {flow.request.url.partition('?')[0]} via {node.key} "
                 f"(timeout {attempt_timeout:.1f}s, budget left {remaining_budget:.1f}s)"
             )
 
@@ -2235,10 +2302,12 @@ class SmartProxyAddon:
             )
 
     async def response(self, flow: mitm_http.HTTPFlow) -> None:
-        pass
+        # The upstream exchange is over, and the dumper runs after this hook. At high
+        # flow_detail it lists query values one by one, which _redact cannot recognise.
+        flow.request.path = flow.request.path.partition("?")[0]
 
     async def error(self, flow: mitm_http.HTTPFlow) -> None:
-        pass
+        await self.response(flow)
 
 
 addons = [SmartProxyAddon()]

@@ -120,6 +120,7 @@ class TestUpstreamFailureAttribution(unittest.TestCase):
             addon.client_disconnected(flow.client_conn)
             release.set()
 
+        gc.collect()  # sockets left by earlier tests must not count against this one
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ResourceWarning)
             thread = threading.Thread(target=disconnect)
