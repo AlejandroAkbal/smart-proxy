@@ -107,6 +107,18 @@ def _socks5_sign_in(port, data):
         time.sleep(0.3)
 
 
+def _send_bad_client_hello(port, login, payload):
+    """Open a tunnel, then send a TLS handshake record that is not a ClientHello."""
+    hello = b"\x01\x00\x00" + bytes([len(payload)]) + payload
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(
+            f"CONNECT origin.test:443 HTTP/1.1\r\nProxy-Authorization: Basic {login}\r\n\r\n".encode()
+        )
+        assert b" 200 " in sock.recv(4096)
+        sock.sendall(b"\x16\x03\x01" + len(hello).to_bytes(2) + hello)
+        time.sleep(0.3)
+
+
 def _send(port, request_line):
     with socket.create_connection(("127.0.0.1", port), timeout=20) as sock:
         sock.sendall(f"{request_line}\r\nHost: origin.test\r\nConnection: close\r\n\r\n".encode())
@@ -209,10 +221,13 @@ class TestLogRedaction(unittest.TestCase):
                 # Signed in, then an unsupported BIND request with bytes after it.
                 b"\x01\x04user\x0cmade-up-pass\x05\x02\x00\x03made-up-payload",
             )
+            _send_bad_client_hello(
+                http_port, base64.b64encode(b"user:made-up-pass").decode(), b"made-up-tls-secret"
+            )
             time.sleep(0.3)
         output = output[0]
 
-        secrets = [basic, "made-up-token", "made-up-cookie", "made-up-user", "made-up-password",
+        secrets = [b"made-up-tls-secret".hex(), basic, "made-up-token", "made-up-cookie", "made-up-user", "made-up-password",
                    "made-up-socks-pass", "made-up-payload", "made-up-pass"]
         self.assertEqual([s for s in secrets if s in output], [], output)
         for expected in (
@@ -221,6 +236,7 @@ class TestLogRedaction(unittest.TestCase):
             "before completing request headers: b'...'",
             "before completing SOCKS5 handshake: b'...'",
             "Unsupported SOCKS5 request: b'...'",
+            "Cannot parse ClientHello: ...",
         ):
             self.assertIn(expected, output)
 
@@ -266,6 +282,28 @@ class TestLogRedaction(unittest.TestCase):
             ("Item foo#bar failed with TimeoutError", "Item foo#bar failed with TimeoutError"),
             ("cannot reach http://user:made/up@origin.test/p", "cannot reach http://origin.test/p"),
             ("cannot reach user:made/up@origin.test:8080", "cannot reach origin.test:8080"),
+            ("upstream=user:made/up@origin.test:8080", "upstream=origin.test:8080"),
+            ("failed (user:made/up@origin.test:8080)", "failed (origin.test:8080)"),
+            ("proxy <user:made/up@origin.test:8080>", "proxy <origin.test:8080>"),
+            ("cannot reach //user:made/up@origin.test/p", "cannot reach //origin.test/p"),
+            ("b'GET //user:made/up@origin.test/p HTTP/1.1\\r\\n'", "b'GET //origin.test/p ...'"),
+            ("b'GET //user:made?up@origin.test/p HTTP/1.1\\r\\n'", "b'GET  ...'"),
+            # Ordinary text with a "b" next to a quote stays whole.
+            *(
+                (kept, kept)
+                for kept in (
+                    "Attempt 1 for GET http://origin.test/a/b'c via exit (timeout 2.0s)",
+                    "Attempt 1 for GET http://origin.test/a-b'c via exit (timeout 2.0s)",
+                    "Error: option 'b' failed with TimeoutError",
+                    'Item "b" failed with 503',
+                    "State: {'a': 'b', 'status': 502}",
+                    "metadata:1234abcd ok (20261227) Cannot parse ClientHello: bad record",
+                )
+            ),
+            (
+                f"Log({'Client closed: ' + repr(b'a' + bytes([39, 34]) + b'made-up')!r}, info)",
+                "Log('Client closed: b\\'...",
+            ),
             ("GET https://origin.test/@name (timeout 2.0s)", "GET https://origin.test/@name (timeout 2.0s)"),
             (
                 "Received invalid header name: b'made-up\\' \"' from client, refusing",
@@ -277,10 +315,14 @@ class TestLogRedaction(unittest.TestCase):
             ),
             ("Unexpected data from server: b'made-up", "Unexpected data from server: b'..."),
             ("DataReceived(client, b'made-up')", "DataReceived(client, b'...')"),
-            ("Log('rejected: b\\'made-up\\'', info)", "Log('rejected: b\\'...\\'', info)"),
+            ("Log('rejected: b\\'made-up\\'', info)", "Log('rejected: b\\'..."),
             ("error_code:0, additional_data:6d616465>", "error_code:0, additional_data:...>"),
             ("not enough data: '6d616465'", "not enough data: '...'"),
             ("Cannot parse QUIC header: Malformed head (6d6164652d757021)", "Cannot parse QUIC header: Malformed head (...)"),
+            ("Cannot parse QUIC header: short (6d6164652d757021)", "Cannot parse QUIC header: short (...)"),
+            ("Cannot parse ClientHello: short (6d6164652d757021)", "Cannot parse ClientHello: short (...)"),
+            ("roaming not supported. (6d6164652d757021)", "roaming not supported. (...)"),
+            ("Cannot parse ClientHello: 160301006d616465", "Cannot parse ClientHello: ..."),
         ):
             with self.subTest(message=message), self.assertLogs("redaction") as logs:
                 logging.getLogger("redaction").warning(message)
