@@ -1,6 +1,8 @@
 """No log output of a real mitmdump may contain query values or address logins."""
 
+import asyncio
 import contextlib
+import logging
 import os
 import socket
 import socketserver
@@ -9,8 +11,11 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import MagicMock, patch
 
 from test_smart_proxy_tls_and_blame import _find_mitmdump_cmd
+
+import smart_proxy
 
 QUERY = "user_id=made-up-id&api_key=made-up-key&login=made-up-login&password_hash=made-up-hash"
 LOGIN = "made-up-user:made-up-password"
@@ -108,7 +113,21 @@ class TestLogRedaction(unittest.TestCase):
                 # mitmproxy rejects these, and logs the line it rejected.
                 _send(port, f"GET http://{LOGIN}@origin.test/some/path?{QUERY} HTTP/1.1")
                 _send(port, f"CONNECT {LOGIN}@origin.test:443 HTTP/1.1")
-                _send(port, f"GET http://origin.test/some/path?broken {QUERY} HTTP/1.1")
+                for target in (
+                    f"http://origin.test/some/path?broken {QUERY}",
+                    f"http://origin.test/some/path? {QUERY}",
+                    f"?{QUERY}",
+                    f"http://origin.test/some/path?a=1 via {QUERY}",
+                    f"http://origin.test/some/path?a=1 HTTP/1.1&{QUERY}",
+                    f"http://made-up-user:made-up?password@origin.test/?{QUERY}",
+                    f"http://made-up-user:made-up /password@origin.test/?{QUERY}",
+                ):
+                    _send(port, f"GET {target} HTTP/1.1")
+                # A client that leaves early gets its raw bytes quoted too.
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                    sock.sendall(f"GET http://{LOGIN}@origin.test/?{QUERY} HTTP/1.1\r\n".encode())
+                    time.sleep(0.3)
+                time.sleep(0.3)
             finally:
                 process.terminate()
                 process.wait(timeout=10)
@@ -133,8 +152,48 @@ class TestLogRedaction(unittest.TestCase):
             "302 Found",
             "Bad HTTP request line",
             "CONNECT origin.test:443",
+            "before completing request headers: b'GET http://origin.test/",
         ):
             self.assertIn(expected, output)
+
+    def test_path_with_a_space_is_not_logged_past_the_query(self):
+        # HTTP/2 lets a raw space into the path, and the HTTP client then quotes it in its error.
+        server = _Exit("redirect")
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        pool = smart_proxy.StickyLatencyPool()
+        pool.update_nodes([smart_proxy.ProxyNode("http", "127.0.0.1", server.server_address[1])])
+        flow = MagicMock(metadata={}, response=None)
+        flow.request.method = "GET"
+        flow.request.pretty_host = "origin.test"
+        flow.request.url = "http://origin.test/p?a=1 api_key=made-up-key"
+        flow.request.headers = {}
+        flow.request.content = b""
+        flow.client_conn = MagicMock(connected=True, id="space-client")
+        with patch.object(smart_proxy, "pool", pool), patch.object(smart_proxy, "PROXY_AUTH", ""):
+            with self.assertLogs("smart_proxy") as logs:
+                asyncio.run(smart_proxy.SmartProxyAddon().request(flow))
+        output = "\n".join(logs.output)
+        self.assertNotIn("made-up-key", output)
+        self.assertIn("Attempt 1 for GET http://origin.test/p via", output)
+        self.assertIn("InvalidURL", output)
+
+    def test_only_the_secret_part_of_a_message_is_removed(self):
+        for message, logged in (
+            (
+                "failed fetching 'http://origin.test/p?api_key=a'b)c' (status 502)",
+                "failed fetching 'http://origin.test/p' (status 502)",
+            ),
+            ("GET /p?k=made-up via exit (timeout 2.0s)", "GET /p via exit (timeout 2.0s)"),
+            ("GET http://origin.test/p?k=made\u00a0up", "GET http://origin.test/p"),
+            ("\x1b[1mhttp://origin.test/p?k=made-up\x1b[0m 200", "\x1b[1mhttp://origin.test/p\x1b[0m 200"),
+            ("    location: next?token=made-up", "    location: next"),
+            ("Error#123: connection reset, retry? no", "Error#123: connection reset, retry? no"),
+            ("Item foo#bar failed with TimeoutError", "Item foo#bar failed with TimeoutError"),
+        ):
+            with self.subTest(message=message), self.assertLogs("redaction") as logs:
+                logging.getLogger("redaction").warning(message)
+            self.assertEqual(logs.records[0].getMessage(), logged)
 
 
 if __name__ == "__main__":
