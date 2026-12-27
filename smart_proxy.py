@@ -31,6 +31,48 @@ from mitmproxy.proxy import commands, events, layer, mode_specs
 from mitmproxy.proxy.layers import modes
 
 logger = logging.getLogger("smart_proxy")
+
+# A login before "@" (in a URL, a CONNECT target or "user:password@host"), and a query
+# or fragment. The latter runs up to " via " or " HTTP/" because rejected lines hold spaces.
+_ADDRESS_SECRETS_RE = re.compile(
+    r"""(?:(?<=://)|(?<=CONNECT ))[^\s/?#]*@|(?<![^\s/'"=(<])[^\s/'"=(<:]*:[^\s/?#]*@|(?<=\S)[?#](?=\S)(?:(?! via | HTTP/).)*"""
+)
+
+
+def _redact(text: str) -> str:
+    """The one place that prepares addresses for the log."""
+    return _ADDRESS_SECRETS_RE.sub("", text)
+
+
+_make_log_record = logging.getLogRecordFactory()
+
+
+def _make_redacted_log_record(*args, **kwargs) -> logging.LogRecord:
+    # Covers every logger: ours, mitmproxy's and the libraries', tracebacks included.
+    record = _make_log_record(*args, **kwargs)
+    text = record.getMessage()
+    if record.exc_info:
+        text += "\n" + logging.Formatter().formatException(record.exc_info)
+    record.msg, record.args, record.exc_info = _redact(text), None, None
+    return record
+
+
+logging.setLogRecordFactory(_make_redacted_log_record)
+
+
+class _RedactedStream:
+    """For mitmproxy's flow dumper, which prints without going through logging."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        return self._stream.write(_redact(text))
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 CHALLENGE_RE = re.compile(
@@ -1717,6 +1759,10 @@ class SmartProxyAddon:
             ctx.options.proxyauth = PROXY_AUTH
 
     def running(self) -> None:
+        master = getattr(ctx, "master", None)
+        dumper = master.addons.get("dumper") if master else None
+        if dumper:
+            dumper.outfp = _RedactedStream(dumper.outfp)
         _refresh_from_sources()
         t = threading.Thread(target=_background_updater, daemon=True)
         t.start()
@@ -2235,10 +2281,12 @@ class SmartProxyAddon:
             )
 
     async def response(self, flow: mitm_http.HTTPFlow) -> None:
-        pass
+        # The upstream exchange is over, and the dumper runs after this hook. At high
+        # flow_detail it lists query values one by one, which _redact cannot recognise.
+        flow.request.path = flow.request.path.partition("?")[0]
 
     async def error(self, flow: mitm_http.HTTPFlow) -> None:
-        pass
+        await self.response(flow)
 
 
 addons = [SmartProxyAddon()]
