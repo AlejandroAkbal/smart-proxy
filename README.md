@@ -64,7 +64,7 @@ raw TCP and UDP tunneling are intentionally unsupported.
 
 ## Testing & Quality Assurance
 
-All changes to `smart_proxy.py` or proxy routing must pass the automated test suites:
+All changes to `smart_proxy.py` or proxy routing must pass the automated test suites. They need Python 3.14 or later with `mitmproxy`, as in the image:
 
 ```bash
 # Core Acceptance Suite

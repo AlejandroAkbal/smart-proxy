@@ -144,7 +144,7 @@ class TestPoolCapacity(unittest.TestCase):
         self.pool.update_nodes([node])
         response = MagicMock(
             status_code=429,
-            content=b"Too Many Requests",
+            raw_content=b"Too Many Requests",
             headers={"Retry-After": "900"},
         )
         before = time.time()
